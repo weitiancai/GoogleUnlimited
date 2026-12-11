@@ -26,6 +26,12 @@ nul
 gotohp.config*
 identity.profile
 
+# Upload session journal of the custom upload engine (runtime state)
+upload-journal.json
+
+# Local Backup Archives (DO NOT COMMIT)
+backups/
+
 # OS Metadata
 Thumbs.db
 ehthumbs.db

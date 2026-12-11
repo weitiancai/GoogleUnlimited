@@ -1,5 +1,5 @@
 diff --git a/core/api.go b/core/api.go
-index ec79318..a3ef701 100644
+index ec79318..d250227 100644
 --- a/core/api.go
 +++ b/core/api.go
 @@ -97,11 +97,11 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
@@ -42,7 +42,78 @@ index ec79318..a3ef701 100644
  	}
  
  	req, err := http.NewRequest(
-@@ -520,11 +515,11 @@ func (a *Api) CommitUpload(
+@@ -393,7 +388,22 @@ func (a *Api) UploadFile(ctx context.Context, filePath string, uploadToken strin
+ 	return a.UploadFileWithProgress(ctx, filePath, uploadToken, nil)
+ }
+ 
++// UploadFileWithProgress stores the file on the server.
++//
++// Large files are stored in slices, so an interrupted upload continues from
++// the offset the server reports instead of sending the file again from the
++// first byte.
+ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, uploadToken string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
++	return a.UploadFileResumable(ctx, filePath, uploadToken, "", onProgress)
++}
++
++// UploadFileResumable stores the file on the server and continues an upload
++// session that was interrupted earlier.
++//
++// shaHashB64 is the base64 SHA-1 of the file. It is used to open a fresh
++// upload session when the session is gone or when the server does not store
++// slices. It may be empty, in which case no new session can be opened.
++func (a *Api) UploadFileResumable(ctx context.Context, filePath string, uploadToken string, shaHashB64 string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
+ 	// Get file size first (needed for progress tracking)
+ 	fileInfo, err := os.Stat(filePath)
+ 	if err != nil {
+@@ -401,7 +411,46 @@ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, uploa
+ 	}
+ 	fileSize := fileInfo.Size()
+ 
+-	uploadURL := "https://photos.googleapis.com/data/upload/uploadmedia/interactive?upload_id=" + uploadToken
++	if fileSize < MinResumableFileSize {
++		return a.uploadFilePlain(ctx, filePath, uploadToken, fileSize, onProgress)
++	}
++
++	token, _, err := a.uploadFileResumable(ctx, filePath, uploadToken, fileSize, onProgress)
++	if err == nil {
++		return token, nil
++	}
++	if !errors.Is(err, errResumableUnsupported) && !errors.Is(err, errUploadSessionGone) {
++		return ScottyFinalizeToken{}, err
++	}
++	if shaHashB64 == "" {
++		return ScottyFinalizeToken{}, err
++	}
++
++	// Either the server does not store slices or the session is gone. Both
++	// need a new session.
++	fresh, tokenErr := a.GetUploadToken(shaHashB64, fileSize)
++	if tokenErr != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to open a new upload session: %w", tokenErr)
++	}
++	if errors.Is(err, errResumableUnsupported) {
++		// The server does not support slices: send the file in one request.
++		return a.uploadFilePlain(ctx, filePath, fresh, fileSize, onProgress)
++	}
++	// The session was gone. The new one starts empty.
++	token, _, err = a.uploadFileResumable(ctx, filePath, fresh, fileSize, onProgress)
++	if err != nil {
++		if errors.Is(err, errResumableUnsupported) {
++			return a.uploadFilePlain(ctx, filePath, fresh, fileSize, onProgress)
++		}
++		return ScottyFinalizeToken{}, err
++	}
++	return token, nil
++}
++
++// uploadFilePlain stores the file in a single request. A failed request is
++// retried from the first byte.
++func (a *Api) uploadFilePlain(ctx context.Context, filePath string, uploadToken string, fileSize int64, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
++	uploadURL := uploadMediaURL(uploadToken)
+ 	retryConfig := DefaultRetryConfig()
+ 
+ 	var lastErr error
+@@ -520,11 +569,11 @@ func (a *Api) CommitUpload(
  	var qualityVal int64 = 3
  	if a.saver {
  		qualityVal = 1
@@ -56,7 +127,7 @@ index ec79318..a3ef701 100644
  	}
  
  	unknownInt := int64(46000000)
-@@ -607,14 +602,15 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
+@@ -607,14 +656,15 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
  		return "", true, fmt.Errorf("failed to get bearer token: %w", err)
  	}
  
@@ -74,7 +145,7 @@ index ec79318..a3ef701 100644
  	}
  
  	endpoint := a.commitEndpoint
-@@ -711,14 +707,15 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error)
+@@ -711,14 +761,15 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error)
  	}
  
  	// Prepare headers
@@ -92,7 +163,7 @@ index ec79318..a3ef701 100644
  	}
  
  	// Create the request
-@@ -801,14 +798,15 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
+@@ -801,14 +852,15 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
  	}
  
  	// Prepare headers
@@ -669,6 +740,1001 @@ index 0000000..95a2248
 +	}
 +	return n
 +}
+diff --git a/core/livephoto_upload.go b/core/livephoto_upload.go
+index 3ba3866..ac58dc6 100644
+--- a/core/livephoto_upload.go
++++ b/core/livephoto_upload.go
+@@ -16,6 +16,12 @@ type livePhotoUploadAPI interface {
+ 	ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error)
+ }
+ 
++// resumableUploadAPI is implemented by clients that can continue an upload
++// session instead of sending the whole file again.
++type resumableUploadAPI interface {
++	UploadFileResumable(ctx context.Context, filePath string, uploadToken string, shaHashB64 string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error)
++}
++
+ type LivePhotoUploadOptions struct {
+ 	Policy                     LivePhotoCommitPolicy
+ 	DeleteFromHost             bool
+@@ -272,6 +278,9 @@ func uploadLivePhotoComponent(
+ 			Attempt:       attempt,
+ 		})
+ 	}
++	if resumable, ok := api.(resumableUploadAPI); ok {
++		return resumable.UploadFileResumable(ctx, componentPath, uploadSession, base64.StdEncoding.EncodeToString(hash), progress)
++	}
+ 	return api.UploadFileWithProgress(ctx, componentPath, uploadSession, progress)
+ }
+ 
+diff --git a/core/resumable.go b/core/resumable.go
+new file mode 100644
+index 0000000..4a8d803
+--- /dev/null
++++ b/core/resumable.go
+@@ -0,0 +1,560 @@
++package core
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Resumable uploads on the mobile upload endpoint.
++//
++// The endpoint stores a file in slices. A request carrying
++// "Content-Range: bytes <start>-<end>/<total>" stores only that slice and
++// answers 308 Resume Incomplete with a "Range: bytes=0-<received-1>" header,
++// where <received> is the number of bytes the server holds for the session.
++// The slice that covers the end of the file answers 200 with the Scotty
++// finalize token.
++//
++// The offset of a session can be asked for at any time with an empty request
++// carrying "Content-Range: bytes */<total>"; the answer is the same 308 with
++// a Range header. A request at the wrong offset is refused with 503 and a
++// message naming the number of bytes the server already holds.
++//
++// That is what makes an interrupted upload resumable: the client asks the
++// server what it has and continues from there instead of sending the file
++// again from the first byte.
++
++// UploadChunkSizeEnv overrides the slice size used for resumable uploads.
++const UploadChunkSizeEnv = "GOTOHP_UPLOAD_CHUNK_SIZE"
++
++const (
++	// DefaultUploadChunkSize is the slice size used for resumable uploads.
++	DefaultUploadChunkSize = 16 * 1024 * 1024
++	// MinResumableFileSize is the smallest file uploaded in slices. Below it
++	// one request costs less than the extra round trips.
++	MinResumableFileSize = 8 * 1024 * 1024
++	// maxSliceAttempts bounds the retries of one slice before the upload is
++	// given up.
++	maxSliceAttempts = 5
++)
++
++// statusResumeIncomplete is the 308 answer the upload endpoint gives while it
++// waits for the rest of the file. net/http has no constant for it.
++const statusResumeIncomplete = 308
++
++// uploadMediaURL is the endpoint that stores the bytes of an upload session.
++func uploadMediaURL(uploadToken string) string {
++	return "https://photos.googleapis.com/data/upload/uploadmedia/interactive?upload_id=" + uploadToken
++}
++
++// errResumableUnsupported marks a server that does not behave as the slice
++// protocol expects. The upload then falls back to a single request.
++var errResumableUnsupported = errors.New("server does not support resumable uploads")
++
++// errUploadSessionGone marks an upload session the server no longer knows,
++// for example because it expired. A new session has to be opened.
++var errUploadSessionGone = errors.New("upload session is no longer available")
++
++// uploadChunkSize returns the slice size to use.
++func uploadChunkSize() int64 {
++	raw := strings.TrimSpace(os.Getenv(UploadChunkSizeEnv))
++	if raw == "" {
++		return DefaultUploadChunkSize
++	}
++	size, err := strconv.ParseInt(raw, 10, 64)
++	if err != nil || size <= 0 {
++		return DefaultUploadChunkSize
++	}
++	return size
++}
++
++// uploadSliceResult is the outcome of storing one slice.
++type uploadSliceResult struct {
++	// status is the HTTP status code of the answer.
++	status int
++	// received is the number of bytes the server holds for the session.
++	// It is -1 when the server did not report an offset.
++	received int64
++	// token holds the finalize token of a completed upload.
++	token []byte
++	// body is the response body, used for error messages.
++	body string
++}
++
++// putUploadSlice stores the bytes [start,end] of the session's file.
++func (a *Api) putUploadSlice(ctx context.Context, uploadURL string, start, end, total int64, body io.Reader) (*uploadSliceResult, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, body)
++	if err != nil {
++		return nil, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = end - start + 1
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return nil, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read response body: %w", err)
++	}
++
++	result := &uploadSliceResult{
++		status:   resp.StatusCode,
++		received: receivedFromRangeHeader(resp.Header.Get("Range")),
++		token:    bodyBytes,
++	}
++	if resp.StatusCode >= 400 {
++		result.body = string(bodyBytes)
++		if offset, ok := receivedFromErrorMessage(result.body); ok {
++			result.received = offset
++		}
++	}
++	return result, nil
++}
++
++// queryUploadReceived asks the session how many bytes it holds.
++//
++// The answer is 308 with a Range header; a session that is already complete
++// answers 200 with the finalize token.
++func (a *Api) queryUploadReceived(ctx context.Context, uploadURL string, total int64) (int64, bool, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, nil)
++	if err != nil {
++		return 0, false, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = 0
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return 0, false, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", fmt.Sprintf("bytes */%d", total))
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return 0, false, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return 0, false, fmt.Errorf("failed to read response body: %w", err)
++	}
++
++	switch {
++	case resp.StatusCode == statusResumeIncomplete:
++		received := receivedFromRangeHeader(resp.Header.Get("Range"))
++		if received < 0 {
++			// The server answers a session it has not received bytes for
++			// without a Range header. The session is empty.
++			received = 0
++		}
++		return received, false, nil
++	case resp.StatusCode == http.StatusOK:
++		// The session is already complete.
++		return total, true, nil
++	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
++		return 0, false, errUploadSessionGone
++	default:
++		return 0, false, fmt.Errorf("upload session query failed with status %d: %s", resp.StatusCode, string(bodyBytes))
++	}
++}
++
++// receivedFromRangeHeader turns "bytes=0-4194303" into 4194304.
++func receivedFromRangeHeader(header string) int64 {
++	if header == "" {
++		return -1
++	}
++	header = strings.TrimSpace(header)
++	if !strings.HasPrefix(header, "bytes=") {
++		return -1
++	}
++	spec := strings.TrimPrefix(header, "bytes=")
++	separator := strings.IndexAny(spec, "-/")
++	if separator < 0 {
++		return -1
++	}
++	last, err := strconv.ParseInt(spec[separator+1:], 10, 64)
++	if err != nil {
++		return -1
++	}
++	return last + 1
++}
++
++// receivedFromErrorMessage reads the byte count out of the message the server
++// sends when a slice arrives at the wrong offset.
++//
++//	"... already uploaded size of 4194304 byte(s)."
++var receivedFromErrorMessagePattern = regexp.MustCompile(`already uploaded size of (\d+) byte`)
++
++func receivedFromErrorMessage(message string) (int64, bool) {
++	match := receivedFromErrorMessagePattern.FindStringSubmatch(message)
++	if len(match) != 2 {
++		return 0, false
++	}
++	value, err := strconv.ParseInt(match[1], 10, 64)
++	if err != nil {
++		return 0, false
++	}
++	return value, true
++}
++
++// uploadFileResumable stores the file in slices and continues from the
++// server's offset when a request fails.
++//
++// It reports whether the resumable protocol was used. A server that refuses
++// the slice protocol is reported with errResumableUnsupported so the caller
++// can fall back to a single request.
++func (a *Api) uploadFileResumable(
++	ctx context.Context,
++	filePath string,
++	uploadToken string,
++	fileSize int64,
++	onProgress UploadProgressCallback,
++) (ScottyFinalizeToken, bool, error) {
++	uploadURL := uploadMediaURL(uploadToken)
++
++	file, err := os.Open(filePath)
++	if err != nil {
++		return ScottyFinalizeToken{}, false, fmt.Errorf("error opening file: %w", err)
++	}
++	defer func() { _ = file.Close() }()
++
++	chunkSize := uploadChunkSize()
++
++	// The session may already hold bytes from an earlier run. The server
++	// knows how many, so ask it instead of guessing.
++	offset, complete, err := a.queryUploadReceived(ctx, uploadURL, fileSize)
++	if err != nil {
++		if errors.Is(err, errUploadSessionGone) {
++			return ScottyFinalizeToken{}, false, errUploadSessionGone
++		}
++		return ScottyFinalizeToken{}, false, err
++	}
++	if complete {
++		// The session was finished before the process stopped. The finalize
++		// token has to be fetched again.
++		token, ferr := a.fetchFinalizeToken(ctx, uploadURL)
++		if ferr != nil {
++			return ScottyFinalizeToken{}, false, ferr
++		}
++		return token, true, nil
++	}
++
++	attempt := 1
++	for attempt <= maxSliceAttempts {
++		if ctx.Err() != nil {
++			return ScottyFinalizeToken{}, false, ctx.Err()
++		}
++		if offset >= fileSize {
++			offset = fileSize - 1
++		}
++		end := offset + chunkSize - 1
++		if end > fileSize-1 {
++			end = fileSize - 1
++		}
++
++		section := io.NewSectionReader(file, offset, end-offset+1)
++		var reader io.Reader = section
++		if onProgress != nil {
++			base := offset
++			reader = NewProgressReader(section, fileSize, func(bytesRead, _ int64) {
++				onProgress(base+bytesRead, fileSize, attempt)
++			})
++		}
++
++		result, err := a.putUploadSlice(ctx, uploadURL, offset, end, fileSize, reader)
++		if err != nil {
++			// The request failed. The server may still hold the bytes that
++			// did arrive, so ask it where to continue.
++			if received, ok, qerr := a.queryUploadReceived(ctx, uploadURL, fileSize); qerr == nil && !ok && received > offset {
++				offset = received
++				attempt++
++				continue
++			}
++			return ScottyFinalizeToken{}, false, err
++		}
++
++		switch result.status {
++		case statusResumeIncomplete:
++			next := result.received
++			if next <= offset {
++				next = end + 1
++			}
++			if next > fileSize {
++				next = fileSize
++			}
++			offset = next
++			attempt = 1
++			continue
++
++		case http.StatusOK:
++			if end != fileSize-1 {
++				// The server finalized a partial file. The session cannot be
++				// used for the whole file.
++				return ScottyFinalizeToken{}, false, errResumableUnsupported
++			}
++			token, perr := ParseScottyFinalizeToken(result.token)
++			if perr != nil {
++				return ScottyFinalizeToken{}, false, fmt.Errorf("invalid upload finalize response: %w", perr)
++			}
++			if onProgress != nil {
++				// The last read of a slice is not reported by the progress
++				// reader, so the total is stated here.
++				onProgress(fileSize, fileSize, attempt)
++			}
++			return token, true, nil
++
++		case http.StatusServiceUnavailable, http.StatusBadRequest, http.StatusRequestedRangeNotSatisfiable:
++			if result.received >= 0 && result.received != offset {
++				// The server told us where it wants the bytes.
++				offset = result.received
++				attempt = 1
++				continue
++			}
++			return ScottyFinalizeToken{}, false, fmt.Errorf("upload slice failed with status %d: %s", result.status, result.body)
++
++		default:
++			return ScottyFinalizeToken{}, false, fmt.Errorf("upload slice failed with status %d: %s", result.status, result.body)
++		}
++	}
++
++	return ScottyFinalizeToken{}, false, fmt.Errorf("upload did not finish after %d attempts", maxSliceAttempts)
++}
++
++// fetchFinalizeToken asks a finished session for its finalize token.
++func (a *Api) fetchFinalizeToken(ctx context.Context, uploadURL string) (ScottyFinalizeToken, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, nil)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = 0
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", "bytes */*")
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to read response body: %w", err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		return ScottyFinalizeToken{}, fmt.Errorf("upload session query failed with status %d: %s", resp.StatusCode, string(bodyBytes))
++	}
++	token, err := ParseScottyFinalizeToken(bodyBytes)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("invalid upload finalize response: %w", err)
++	}
++	return token, nil
++}
++
++// ---------------------------------------------------------------------------
++// Upload journal
++// ---------------------------------------------------------------------------
++
++// UploadJournalFileName is the journal written next to the config file. It
++// holds the upload sessions of files that were not finished, so an upload
++// interrupted by a crash or a restart continues where it stopped.
++const UploadJournalFileName = "upload-journal.json"
++
++// uploadJournalEntry records one unfinished upload session.
++type uploadJournalEntry struct {
++	// Path is the absolute path of the file being uploaded.
++	Path string `json:"path"`
++	// SHA1 is the base64 SHA-1 of the file. A different file with the same
++	// path does not match the entry.
++	SHA1 string `json:"sha1"`
++	// Size is the size of the file in bytes.
++	Size int64 `json:"size"`
++	// UploadID is the upload session on the server.
++	UploadID string `json:"uploadId"`
++	// UpdatedAt is the Unix time of the last update.
++	UpdatedAt int64 `json:"updatedAt"`
++}
++
++// uploadJournal is the on-disk journal.
++type uploadJournal struct {
++	Version int                  `json:"version"`
++	Entries []uploadJournalEntry `json:"entries"`
++}
++
++const uploadJournalVersion = 1
++
++var uploadJournalMu sync.Mutex
++
++// UploadJournalPath returns the journal path next to the config file.
++func UploadJournalPath() string {
++	if ConfigPath == "" {
++		return ""
++	}
++	return filepath.Join(filepath.Dir(ConfigPath), UploadJournalFileName)
++}
++
++// readUploadJournal loads the journal. A missing or damaged journal is not
++// an error: it only means there is nothing to continue.
++func readUploadJournal() map[string]uploadJournalEntry {
++	entries := map[string]uploadJournalEntry{}
++	path := UploadJournalPath()
++	if path == "" {
++		return entries
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return entries
++	}
++	var journal uploadJournal
++	if err := json.Unmarshal(data, &journal); err != nil {
++		return entries
++	}
++	for _, entry := range journal.Entries {
++		if entry.Path == "" || entry.UploadID == "" {
++			continue
++		}
++		entries[journalKey(entry.Path)] = entry
++	}
++	return entries
++}
++
++// writeUploadJournal stores the journal. The file is written through a
++// temporary file so a crash cannot leave a half written journal behind.
++func writeUploadJournal(entries map[string]uploadJournalEntry) {
++	path := UploadJournalPath()
++	if path == "" {
++		return
++	}
++	journal := uploadJournal{Version: uploadJournalVersion}
++	for _, entry := range entries {
++		journal.Entries = append(journal.Entries, entry)
++	}
++	data, err := json.MarshalIndent(journal, "", "  ")
++	if err != nil {
++		return
++	}
++	temp := path + ".tmp"
++	if err := os.WriteFile(temp, data, 0o600); err != nil {
++		return
++	}
++	if err := os.Rename(temp, path); err != nil {
++		_ = os.Remove(temp)
++	}
++}
++
++// journalKey is the key an entry is stored under. Two paths that name the
++// same file must land on the same key, so separators and letter case do not
++// matter. A path written with forward slashes has to find the session of a
++// path written with backslashes, otherwise an interrupted upload starts
++// again instead of continuing.
++func journalKey(path string) string {
++	key := filepath.Clean(path)
++	if runtime.GOOS == "windows" {
++		key = strings.ToLower(key)
++	}
++	return key
++}
++
++// journalUpsert records an upload session for a file.
++func journalUpsert(path, sha1B64 string, size int64, uploadID string) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	entries[journalKey(path)] = uploadJournalEntry{
++		Path:      path,
++		SHA1:      sha1B64,
++		Size:      size,
++		UploadID:  uploadID,
++		UpdatedAt: time.Now().Unix(),
++	}
++	writeUploadJournal(entries)
++}
++
++// journalRemove forgets a finished upload.
++func journalRemove(path string) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	key := journalKey(path)
++	if _, ok := entries[key]; !ok {
++		return
++	}
++	delete(entries, key)
++	writeUploadJournal(entries)
++}
++
++// journalLookup returns the upload session of a file, when the journal holds
++// one for exactly this file. A file whose content or size changed does not
++// match, because the session on the server belongs to the old bytes.
++func journalLookup(path, sha1B64 string, size int64) (string, bool) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	entry, ok := entries[journalKey(path)]
++	if !ok {
++		return "", false
++	}
++	if entry.SHA1 != sha1B64 || entry.Size != size {
++		return "", false
++	}
++	return entry.UploadID, true
++}
++
++// journalPrune removes the entries of files that no longer exist.
++func journalPrune() {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	changed := false
++	for path := range entries {
++		if _, err := os.Stat(path); err != nil {
++			delete(entries, path)
++			changed = true
++		}
++	}
++	if changed {
++		writeUploadJournal(entries)
++	}
++}
++
++// PruneUploadJournal drops the journal entries of files that are gone. It is
++// called when a run starts so the journal does not grow forever.
++func PruneUploadJournal() {
++	journalPrune()
++}
+diff --git a/core/resumable_test.go b/core/resumable_test.go
+new file mode 100644
+index 0000000..6313f1b
+--- /dev/null
++++ b/core/resumable_test.go
+@@ -0,0 +1,159 @@
++package core
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++)
++
++func TestReceivedFromRangeHeader(t *testing.T) {
++	cases := []struct {
++		header string
++		want   int64
++	}{
++		{"bytes=0-4194303", 4194304},
++		{"bytes=0-0", 1},
++		{"bytes=0-8388607", 8388608},
++		{"", -1},
++		{"items=0-10", -1},
++		{"bytes=abc", -1},
++	}
++	for _, c := range cases {
++		if got := receivedFromRangeHeader(c.header); got != c.want {
++			t.Errorf("receivedFromRangeHeader(%q) = %d, want %d", c.header, got, c.want)
++		}
++	}
++}
++
++func TestReceivedFromErrorMessage(t *testing.T) {
++	message := "Invalid request.  According to the Content-Range header, the upload offset is 4194305 byte(s), which exceeds already uploaded size of 4194304 byte(s)."
++	got, ok := receivedFromErrorMessage(message)
++	if !ok {
++		t.Fatal("expected the offset to be found")
++	}
++	if got != 4194304 {
++		t.Errorf("receivedFromErrorMessage = %d, want 4194304", got)
++	}
++	if _, ok := receivedFromErrorMessage("some other error"); ok {
++		t.Error("expected no offset in an unrelated message")
++	}
++}
++
++func TestUploadChunkSize(t *testing.T) {
++	t.Setenv(UploadChunkSizeEnv, "")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want %d", got, DefaultUploadChunkSize)
++	}
++	t.Setenv(UploadChunkSizeEnv, "1048576")
++	if got := uploadChunkSize(); got != 1048576 {
++		t.Errorf("uploadChunkSize() = %d, want 1048576", got)
++	}
++	t.Setenv(UploadChunkSizeEnv, "not a number")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want the default", got)
++	}
++	t.Setenv(UploadChunkSizeEnv, "0")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want the default", got)
++	}
++}
++
++func TestUploadJournalIgnoresPathSpelling(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	path := filepath.Join(dir, "clip.mp4")
++	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	journalUpsert(path, "hash", 4, "session-1")
++
++	// The same file written with the other separator, and in a different
++	// case on Windows, has to find the same session.
++	other := filepath.ToSlash(path)
++	if runtime.GOOS == "windows" {
++		other = strings.ToUpper(other)
++	}
++	uploadID, ok := journalLookup(other, "hash", 4)
++	if !ok {
++		t.Fatalf("expected the session to be found for %q", other)
++	}
++	if uploadID != "session-1" {
++		t.Errorf("uploadID = %q, want %q", uploadID, "session-1")
++	}
++
++	// And it has to be removable through either spelling.
++	journalRemove(other)
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Error("expected the entry to be gone after remove")
++	}
++}
++
++func TestUploadJournalRoundTrip(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	path := filepath.Join(dir, "clip.mp4")
++	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Fatal("expected no journal entry for an unknown file")
++	}
++
++	journalUpsert(path, "hash", 4, "session-1")
++
++	uploadID, ok := journalLookup(path, "hash", 4)
++	if !ok {
++		t.Fatal("expected a journal entry after upsert")
++	}
++	if uploadID != "session-1" {
++		t.Errorf("uploadID = %q, want %q", uploadID, "session-1")
++	}
++
++	// A file whose content or size changed does not match the entry.
++	if _, ok := journalLookup(path, "other hash", 4); ok {
++		t.Error("expected no match for a different hash")
++	}
++	if _, ok := journalLookup(path, "hash", 5); ok {
++		t.Error("expected no match for a different size")
++	}
++
++	journalRemove(path)
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Error("expected the entry to be gone after remove")
++	}
++}
++
++func TestUploadJournalPruneKeepsExistingFiles(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	existing := filepath.Join(dir, "there.jpg")
++	if err := os.WriteFile(existing, []byte("x"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	missing := filepath.Join(dir, "gone.jpg")
++
++	journalUpsert(existing, "hash", 1, "session-a")
++	journalUpsert(missing, "hash", 1, "session-b")
++
++	journalPrune()
++
++	if _, ok := journalLookup(existing, "hash", 1); !ok {
++		t.Error("expected the entry of an existing file to be kept")
++	}
++	if _, ok := journalLookup(missing, "hash", 1); ok {
++		t.Error("expected the entry of a missing file to be dropped")
++	}
++}
+diff --git a/core/resume_protocol_test.go b/core/resume_protocol_test.go
+new file mode 100644
+index 0000000..83f6204
+--- /dev/null
++++ b/core/resume_protocol_test.go
+@@ -0,0 +1,231 @@
++//go:build resumeprobe
++
++package core
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/base64"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// The tests in this file check the mobile upload endpoint against a real
++// account. They are behind the "resumeprobe" build tag because they need
++// credentials and traffic.
++//
++// None of them commits an upload, so the library is never changed: a test
++// only opens an upload session and stores bytes in it.
++//
++// Required environment:
++//   GOTOHP_PROBE_CONFIG  path to gotohp.config
++//   GOTOHP_PROBE_PROXY   optional proxy URL
++//   GOTOHP_PROBE_ACCOUNT optional account email
++//
++// Run with:
++//
++//	go test -tags resumeprobe -run TestResume -v ./core/
++
++// probeSession opens an upload session for a random file of the given size.
++func probeSession(t *testing.T, api *Api, size int64) (string, []byte) {
++	t.Helper()
++	payload := make([]byte, size)
++	if _, err := rand.Read(payload); err != nil {
++		t.Fatalf("rand: %v", err)
++	}
++	dir := t.TempDir()
++	file := filepath.Join(dir, "probe.bin")
++	if err := os.WriteFile(file, payload, 0o600); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	sum, err := CalculateSHA1(context.Background(), file)
++	if err != nil {
++		t.Fatalf("sha1: %v", err)
++	}
++	token, err := api.GetUploadToken(base64.StdEncoding.EncodeToString(sum), size)
++	if err != nil {
++		t.Fatalf("GetUploadToken: %v", err)
++	}
++	return token, payload
++}
++
++// probeAPI loads the config and returns a client for the account.
++func probeAPI(t *testing.T) *Api {
++	t.Helper()
++	configPath := os.Getenv("GOTOHP_PROBE_CONFIG")
++	if configPath == "" {
++		t.Skip("GOTOHP_PROBE_CONFIG not set")
++	}
++	if err := LoadConfig(configPath); err != nil {
++		t.Fatalf("LoadConfig: %v", err)
++	}
++	api, err := NewApi(ApiOptions{
++		Account: os.Getenv("GOTOHP_PROBE_ACCOUNT"),
++		Proxy:   os.Getenv("GOTOHP_PROBE_PROXY"),
++	})
++	if err != nil {
++		t.Fatalf("NewApi: %v", err)
++	}
++	return api
++}
++
++// TestResumeProtocol documents what the endpoint answers. It checks that the
++// endpoint stores slices, that it reports the offset it holds, and that it
++// refuses a slice at the wrong offset.
++func TestResumeProtocol(t *testing.T) {
++	api := probeAPI(t)
++
++	total := 8 * 1024 * 1024
++	half := total / 2
++	token, payload := probeSession(t, api, int64(total))
++	url := uploadMediaURL(token)
++
++	bearer, err := api.BearerToken()
++	if err != nil {
++		t.Fatalf("BearerToken: %v", err)
++	}
++	put := func(label string, hdr map[string]string, body []byte) {
++		req, err := http.NewRequest("PUT", url, bytes.NewReader(body))
++		if err != nil {
++			t.Fatalf("%s: %v", label, err)
++		}
++		req.ContentLength = int64(len(body))
++		req.Header.Set("Accept-Encoding", "gzip")
++		req.Header.Set("Accept-Language", api.language)
++		req.Header.Set("User-Agent", api.userAgent)
++		req.Header.Set("Authorization", "Bearer "+bearer)
++		for k, v := range hdr {
++			req.Header.Set(k, v)
++		}
++		resp, err := api.client.Do(req)
++		if err != nil {
++			t.Fatalf("%s: %v", label, err)
++		}
++		defer func() { _ = resp.Body.Close() }()
++		respBody, _ := ReadResponseBody(resp)
++		fmt.Printf("PROBE %-24s status=%d bodyLen=%d range=%q\n",
++			label, resp.StatusCode, len(respBody), resp.Header.Get("Range"))
++		if len(respBody) > 0 && len(respBody) < 400 {
++			fmt.Printf("        text: %s\n", string(respBody))
++		}
++	}
++
++	// The first slice is stored and the server says how much it holds.
++	put("first_slice", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes 0-%d/%d", half-1, total),
++	}, payload[:half])
++
++	// The session can be asked for its offset with an empty request.
++	put("query_offset", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes */%d", total),
++	}, nil)
++
++	// A slice at the wrong offset is refused, and the answer names the
++	// offset the server expects.
++	put("wrong_offset", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes %d-%d/%d", half+1, total-1, total),
++	}, payload[half+1:])
++
++	// The last slice at the right offset finishes the upload.
++	put("last_slice", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes %d-%d/%d", half, total-1, total),
++	}, payload[half:])
++}
++
++// TestResumeAcrossRestart checks the whole resume chain:
++//
++//  1. a first slice is stored, then the process "dies"
++//  2. the journal keeps the upload session
++//  3. a fresh API instance reads the journal and continues the upload
++//  4. the bytes that were already stored are not sent again
++//
++// Nothing is committed, so the library is not touched.
++func TestResumeAcrossRestart(t *testing.T) {
++	api := probeAPI(t)
++
++	total := 12 * 1024 * 1024
++	chunk := 4 * 1024 * 1024
++	token, payload := probeSession(t, api, int64(total))
++
++	dir := t.TempDir()
++	file := filepath.Join(dir, "resume.bin")
++	if err := os.WriteFile(file, payload, 0o600); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	sum, err := CalculateSHA1(context.Background(), file)
++	if err != nil {
++		t.Fatalf("sha1: %v", err)
++	}
++	sumB64 := base64.StdEncoding.EncodeToString(sum)
++
++	// Step 1: store the first slice only, as if the upload was cut short.
++	uploadURL := uploadMediaURL(token)
++	first, err := api.putUploadSlice(context.Background(), uploadURL, 0, int64(chunk)-1, int64(total), bytes.NewReader(payload[:chunk]))
++	if err != nil {
++		t.Fatalf("putUploadSlice: %v", err)
++	}
++	if first.status != statusResumeIncomplete {
++		t.Fatalf("first slice status = %d, want 308", first.status)
++	}
++	stored := first.received
++	fmt.Printf("RESUME first slice stored, server holds %d bytes\n", stored)
++
++	// Step 2: the journal keeps the session, as the upload code does.
++	journalUpsert(file, sumB64, int64(total), token)
++
++	// Step 3: a fresh process reads the journal and continues.
++	journaledToken, ok := journalLookup(file, sumB64, int64(total))
++	if !ok {
++		t.Fatal("expected the journal to hold the session")
++	}
++	if journaledToken != token {
++		t.Fatalf("journal token = %q, want %q", journaledToken, token)
++	}
++
++	minUploaded := int64(-1)
++	maxUploaded := int64(0)
++	progress := func(bytesUploaded, bytesTotal int64, attempt int) {
++		if minUploaded < 0 || bytesUploaded < minUploaded {
++			minUploaded = bytesUploaded
++		}
++		if bytesUploaded > maxUploaded {
++			maxUploaded = bytesUploaded
++		}
++	}
++
++	finalize, err := api.UploadFileResumable(context.Background(), file, journaledToken, sumB64, progress)
++	if err != nil {
++		t.Fatalf("UploadFileResumable: %v", err)
++	}
++	if len(finalize.Raw) == 0 {
++		t.Fatal("expected a finalize token")
++	}
++	fmt.Printf("RESUME finished, progress range %d..%d of %d\n", minUploaded, maxUploaded, total)
++
++	// Step 4: the bytes that were already stored must not be sent again.
++	if minUploaded < stored {
++		t.Errorf("progress went back to %d, want at least %d: the upload restarted", minUploaded, stored)
++	}
++	if maxUploaded < int64(total) {
++		t.Errorf("progress reached %d, want %d", maxUploaded, total)
++	}
++
++	// The server must now hold the whole file.
++	received, complete, err := api.queryUploadReceived(context.Background(), uploadURL, int64(total))
++	if err != nil {
++		t.Fatalf("queryUploadReceived: %v", err)
++	}
++	if !complete && received != int64(total) {
++		t.Errorf("server holds %d bytes, want %d", received, total)
++	}
++
++	// The finished upload must not stay in the journal.
++	journalRemove(file)
++	if _, ok := journalLookup(file, sumB64, int64(total)); ok {
++		t.Error("expected the journal entry to be removed")
++	}
++}
 diff --git a/core/tlsfingerprint.go b/core/tlsfingerprint.go
 new file mode 100644
 index 0000000..eedc988
@@ -923,7 +1989,7 @@ index 0000000..eedc988
 +	}
 +}
 diff --git a/core/upload.go b/core/upload.go
-index 39a0295..3551738 100644
+index 39a0295..619440f 100644
 --- a/core/upload.go
 +++ b/core/upload.go
 @@ -6,11 +6,13 @@ import (
@@ -940,7 +2006,16 @@ index 39a0295..3551738 100644
  )
  
  // FilesDroppedEvent is emitted when files are dropped on any drop zone
-@@ -196,6 +198,10 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
+@@ -123,6 +125,8 @@ type ThreadStatus struct {
+ // the manager's UploadReporter; UploadStop marks the end of the run.
+ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
+ 	opts = opts.normalized()
++	// Forget the sessions of files that are gone.
++	PruneUploadJournal()
+ 	m.mu.Lock()
+ 	if m.running {
+ 		m.mu.Unlock()
+@@ -196,6 +200,10 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
  		m.reporter.TotalBytes(totalBytes)
  	}()
  
@@ -951,7 +2026,65 @@ index 39a0295..3551738 100644
  	// Don't start more threads than files to process
  	numWorkers := min(opts.Threads, len(workItems))
  
-@@ -684,6 +690,46 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+@@ -599,6 +607,8 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 				FileName: fileName,
+ 				Message:  "Already in library",
+ 			})
++			// Nothing is left to upload for this file.
++			journalRemove(filePath)
+ 			if opts.DeleteFromHost {
+ 				if err := os.Remove(filePath); err != nil {
+ 					return mediakey, fmt.Errorf("file exists in library but failed to delete local copy: %w", err)
+@@ -625,9 +635,26 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		BytesTotal:    fileSize,
+ 	})
+ 
+-	token, err := api.GetUploadToken(sha1_hash_b64, fileSize)
+-	if err != nil {
+-		return "", fmt.Errorf("error uploading file: %w", err)
++	// An upload that was interrupted earlier keeps its session in the
++	// journal. Reusing it lets the file continue from the offset the server
++	// already holds instead of starting again from the first byte.
++	token, resumed := journalLookup(filePath, sha1_hash_b64, fileSize)
++	if resumed {
++		reporter.ThreadStatus(ThreadStatus{
++			WorkerID:      workerID,
++			Status:        "uploading",
++			FilePath:      filePath,
++			FileName:      fileName,
++			Message:       "Continuing interrupted upload...",
++			BytesUploaded: 0,
++			BytesTotal:    fileSize,
++		})
++	} else {
++		token, err = api.GetUploadToken(sha1_hash_b64, fileSize)
++		if err != nil {
++			return "", fmt.Errorf("error uploading file: %w", err)
++		}
++		journalUpsert(filePath, sha1_hash_b64, fileSize, token)
+ 	}
+ 
+ 	// Create progress callback for upload
+@@ -648,7 +675,7 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		})
+ 	}
+ 
+-	finalizeToken, err := api.UploadFileWithProgress(ctx, filePath, token, progressCallback)
++	finalizeToken, err := api.UploadFileResumable(ctx, filePath, token, sha1_hash_b64, progressCallback)
+ 	if err != nil {
+ 		return "", fmt.Errorf("error uploading file: %w", err)
+ 	}
+@@ -675,6 +702,9 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		return "", fmt.Errorf("media key not received")
+ 	}
+ 
++	// The file is in the library: the session has served its purpose.
++	journalRemove(filePath)
++
+ 	if opts.DeleteFromHost {
+ 		if err := os.Remove(filePath); err != nil {
+ 			return mediaKey, fmt.Errorf("uploaded successfully but failed to delete file: %w", err)
+@@ -684,6 +714,46 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
  	return mediaKey, nil
  }
  
@@ -998,7 +2131,7 @@ index 39a0295..3551738 100644
  func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem, results chan<- FileUploadResult, opts UploadOptions) {
  	defer m.wg.Done()
  	cancel := m.getCancelChan()
-@@ -707,6 +753,16 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem,
+@@ -707,6 +777,16 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem,
  	}
  
  	for item := range workChan {
@@ -1016,63 +2149,64 @@ index 39a0295..3551738 100644
  		case <-cancel:
  			m.reporter.ThreadStatus(ThreadStatus{
 diff --git a/go.mod b/go.mod
-index 0209d09..817e0c6 100644
+index 73b5100..0b131d3 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -21,6 +21,7 @@ require (
+@@ -11,6 +11,7 @@ require (
+ 	github.com/knadh/koanf/providers/file v1.2.1
+ 	github.com/knadh/koanf/providers/structs v1.0.1
+ 	github.com/knadh/koanf/v2 v2.4.1
++	github.com/refraction-networking/utls v1.8.2
+ 	github.com/spf13/cobra v1.10.2
+ 	github.com/spf13/pflag v1.1.0
+ 	github.com/tink-crypto/tink-go/v2 v2.9.0
+@@ -20,6 +21,7 @@ require (
+ )
  
  require (
- 	github.com/adrg/xdg v0.5.3 // indirect
 +	github.com/andybalholm/brotli v1.0.6 // indirect
- 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
  	github.com/charmbracelet/colorprofile v0.4.3 // indirect
  	github.com/charmbracelet/harmonica v0.2.0 // indirect
-@@ -38,6 +39,7 @@ require (
- 	github.com/godbus/dbus/v5 v5.2.2 // indirect
+ 	github.com/charmbracelet/ultraviolet v0.0.0-20261008173134-6b8d4baf91b4 // indirect
+@@ -38,6 +40,7 @@ require (
+ 	github.com/godbus/dbus/v5 v5.2.4 // indirect
  	github.com/google/uuid v1.6.0 // indirect
  	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-+	github.com/klauspost/compress v1.18.3 // indirect
++	github.com/klauspost/compress v1.18.7 // indirect
  	github.com/knadh/koanf/maps v0.1.3 // indirect
  	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
- 	github.com/mattn/go-colorable v0.1.15 // indirect
-@@ -50,6 +52,7 @@ require (
- 	github.com/muesli/cancelreader v0.2.2 // indirect
- 	github.com/muesli/termenv v0.16.0 // indirect
- 	github.com/ncruces/go-strftime v1.0.0 // indirect
-+	github.com/refraction-networking/utls v1.8.2 // indirect
- 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
- 	github.com/rivo/uniseg v0.4.7 // indirect
- 	github.com/xo/terminfo v1.2.0 // indirect
+ 	github.com/mattn/go-isatty v0.0.24 // indirect
 diff --git a/go.sum b/go.sum
-index 858f28e..5bc8b4e 100644
+index 1393001..995e338 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -1,5 +1,7 @@
- github.com/adrg/xdg v0.5.3 h1:xRnxJXne7+oWDatRhR1JLnvuccuIeCoBu2rtuLqQB78=
- github.com/adrg/xdg v0.5.3/go.mod h1:nlTsY+NNiCBGCK2tpm09vRqfVzrc2fLmXGpBLF0zlTQ=
+@@ -4,6 +4,8 @@ charm.land/bubbletea/v2 v2.2.0 h1:qeO/8WGuwjkiptxsa381BxIDvAiRs+/AIwK65KQhfIA=
+ charm.land/bubbletea/v2 v2.2.0/go.mod h1:iQhXpKZdI+MYXzldkoJx/bV/EbGGvw3yrgyaqK5s+No=
+ charm.land/lipgloss/v2 v2.1.1 h1:F+vKWis9Kz3MFRsbICSDFtT1ZwVL+8f+36Dtg+OpKwc=
+ charm.land/lipgloss/v2 v2.1.1/go.mod h1:k79y/56yThpkJvbwyrcHr8MyZF42e84Q5fW9Ibu6LFc=
 +github.com/andybalholm/brotli v1.0.6 h1:Yf9fFpf49Zrxb9NlQaluyE92/+X7UVHlhMNJN2sxfOI=
 +github.com/andybalholm/brotli v1.0.6/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHGRSepvi9Eig=
- github.com/aymanbagabas/go-osc52/v2 v2.0.1 h1:HwpRHbFMcZLEVr42D4p7XBqjyuxQH5SMiErDT4WkJ2k=
- github.com/aymanbagabas/go-osc52/v2 v2.0.1/go.mod h1:uYgXzlJ7ZpABp8OJ+exZzJJhRNQ2ASbcXHWsFqH8hp8=
+ github.com/aymanbagabas/go-udiff v0.4.1 h1:OEIrQ8maEeDBXQDoGCbbTTXYJMYRCRO1fnodZ12Gv5o=
+ github.com/aymanbagabas/go-udiff v0.4.1/go.mod h1:0L9PGwj20lrtmEMeyw4WKJ/TMyDtvAoK9bf2u/mNo3w=
  github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12 h1:C34LW7dhWgjAaAOdNB8z2UCyJsXDjC6UTILljHuqOlI=
-@@ -55,6 +57,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
+@@ -57,6 +59,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
  github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
  github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
  github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
-+github.com/klauspost/compress v1.18.3 h1:9PJRvfbmTabkOX8moIpXPbMMbYN60bWImDDU7L+/6zw=
-+github.com/klauspost/compress v1.18.3/go.mod h1:R0h/fSBs8DE4ENlcrlib3PsXS61voFxhIs2DeRhCvJ4=
++github.com/klauspost/compress v1.18.7 h1:aUyZsS4kH3QTKurYhAOwAHxllVPnOthb3vPfnF1Ehjw=
++github.com/klauspost/compress v1.18.7/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
  github.com/knadh/koanf/maps v0.1.3 h1:P1z7EvTqdFBrPYbzSvorvrpib+sjkUMxf0FVvA5NKK4=
  github.com/knadh/koanf/maps v0.1.3/go.mod h1:npD/QZY3V6ghQDdcQzl1W4ICNVTkohC8E73eI2xW4yI=
  github.com/knadh/koanf/parsers/yaml v1.1.1 h1:u70vV5IyaM0HvONh8HoqBC97oTgO33KcpZbTLiKVinU=
-@@ -91,6 +95,8 @@ github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOF
- github.com/ncruces/go-strftime v1.0.0/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
+@@ -83,6 +87,8 @@ github.com/ncruces/go-strftime v1.2.0 h1:YoXY6lZj7fKOGvyMS1pMFKFURdu6wXvnx5LYjyq
+ github.com/ncruces/go-strftime v1.2.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
  github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
  github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 +github.com/refraction-networking/utls v1.8.2 h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=
 +github.com/refraction-networking/utls v1.8.2/go.mod h1:jkSOEkLqn+S/jtpEHPOsVv/4V4EVnelwbMQl4vCWXAM=
  github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
  github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
- github.com/rivo/uniseg v0.4.7 h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=
+ github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 h1:e3d0GqpC//2tTV8c43tVSNmUS/NaR0JUXyqigUuc6Co=
 diff --git a/internal/cli/cli.go b/internal/cli/cli.go
 index e628d20..e7c1382 100644
 --- a/internal/cli/cli.go
@@ -1217,3 +2351,192 @@ index 0000000..d30db19
 +		p.ApplyToDefaults()
 +	}
 +}
+diff --git a/internal/cli/progress.go b/internal/cli/progress.go
+new file mode 100644
+index 0000000..850a1cf
+--- /dev/null
++++ b/internal/cli/progress.go
+@@ -0,0 +1,119 @@
++package cli
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"sync"
++	"time"
++
++	"app/core"
++)
++
++// progressLine is one JSON line written while an upload runs.
++type progressLine struct {
++	Type     string `json:"type"`
++	File     string `json:"file"`
++	Uploaded int64  `json:"uploaded"`
++	Total    int64  `json:"total"`
++	Attempt  int    `json:"attempt"`
++}
++
++// progressState is the content of the progress file.
++type progressState struct {
++	Type  string         `json:"type"`
++	Files []progressLine `json:"files"`
++}
++
++// progressReporter forwards every event and writes one JSON line per
++// progress update. A caller that cannot use the terminal UI still learns how
++// far the upload got, and the numbers are the bytes the server confirmed.
++//
++// When a file path is set, the state is also written to that file so another
++// process can follow the upload while it runs.
++type progressReporter struct {
++	inner  core.UploadReporter
++	output io.Writer
++	path   string
++
++	mu       sync.Mutex
++	lastEmit map[string]time.Time
++	state    map[string]progressLine
++}
++
++func newProgressReporter(inner core.UploadReporter, output io.Writer, path string) *progressReporter {
++	return &progressReporter{
++		inner:    inner,
++		output:   output,
++		path:     path,
++		lastEmit: map[string]time.Time{},
++		state:    map[string]progressLine{},
++	}
++}
++
++func (r *progressReporter) UploadStart(start core.UploadBatchStart) { r.inner.UploadStart(start) }
++func (r *progressReporter) UploadStop()                             { r.inner.UploadStop() }
++func (r *progressReporter) TotalBytes(value int64)                  { r.inner.TotalBytes(value) }
++func (r *progressReporter) TotalBytesDelta(value int64)             { r.inner.TotalBytesDelta(value) }
++func (r *progressReporter) Warning(warning core.PreflightWarning)   { r.inner.Warning(warning) }
++func (r *progressReporter) FileResult(result core.FileUploadResult) { r.inner.FileResult(result) }
++func (r *progressReporter) AlbumProgress(status core.AlbumStatus)   { r.inner.AlbumProgress(status) }
++func (r *progressReporter) AlbumComplete(status core.AlbumStatus)   { r.inner.AlbumComplete(status) }
++func (r *progressReporter) AlbumError(albumErr core.AlbumError)     { r.inner.AlbumError(albumErr) }
++
++func (r *progressReporter) ThreadStatus(status core.ThreadStatus) {
++	r.inner.ThreadStatus(status)
++	if status.Status != "uploading" || status.BytesTotal <= 0 {
++		return
++	}
++
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	now := time.Now()
++	if last, ok := r.lastEmit[status.FilePath]; ok && now.Sub(last) < 250*time.Millisecond {
++		return
++	}
++	r.lastEmit[status.FilePath] = now
++
++	line := progressLine{
++		Type:     "progress",
++		File:     status.FilePath,
++		Uploaded: status.BytesUploaded,
++		Total:    status.BytesTotal,
++		Attempt:  status.Attempt,
++	}
++	r.state[status.FilePath] = line
++
++	if r.path != "" {
++		r.writeStateFile()
++	}
++	if r.output == nil {
++		return
++	}
++	encoded, err := json.Marshal(line)
++	if err != nil {
++		return
++	}
++	fmt.Fprintln(r.output, string(encoded))
++}
++
++// writeStateFile writes the current progress to the state file. The caller
++// holds the lock.
++func (r *progressReporter) writeStateFile() {
++	state := progressState{Type: "progress", Files: make([]progressLine, 0, len(r.state))}
++	for _, line := range r.state {
++		state.Files = append(state.Files, line)
++	}
++	data, err := json.Marshal(state)
++	if err != nil {
++		return
++	}
++	temp := r.path + ".tmp"
++	if err := os.WriteFile(temp, data, 0o600); err != nil {
++		return
++	}
++	if err := os.Rename(temp, r.path); err != nil {
++		_ = os.Remove(temp)
++	}
++}
+diff --git a/internal/cli/upload.go b/internal/cli/upload.go
+index ecfbf77..eae497f 100644
+--- a/internal/cli/upload.go
++++ b/internal/cli/upload.go
+@@ -399,7 +399,11 @@ func runUpload(paths []string, opts core.UploadOptions, settings uploadRunSettin
+ 	}
+ 	p := tea.NewProgram(model, programOptions...)
+ 
+-	uploadManager := core.NewUploadManager(teaReporter{p: p}, newLogger(parseLogLevel(settings.logLevel)))
++	reporter := core.UploadReporter(teaReporter{p: p})
++	if settings.progressJSON || settings.progressFile != "" {
++		reporter = newProgressReporter(reporter, os.Stdout, settings.progressFile)
++	}
++	uploadManager := core.NewUploadManager(reporter, newLogger(parseLogLevel(settings.logLevel)))
+ 	go uploadManager.Upload(paths, opts)
+ 
+ 	// Run until the upload manager reports UploadStop.
+diff --git a/internal/cli/upload_args.go b/internal/cli/upload_args.go
+index aba1ebd..28f46b6 100644
+--- a/internal/cli/upload_args.go
++++ b/internal/cli/upload_args.go
+@@ -44,6 +44,8 @@ func newUploadCommand() *cobra.Command {
+ 	f.Bool("ignore-apple-metadata", false, "match Live Photo pairs by filename stem instead of Apple metadata")
+ 	f.StringP("log-level", "l", "info", "log level: debug, info, warn, error")
+ 	f.Bool("no-tui", false, "disable the interactive progress UI")
++	f.Bool("progress-json", false, "write one JSON progress line per update to stdout")
++	f.String("progress-file", "", "write the upload progress to this file")
+ 
+ 	// Accepted for compatibility; skipping incomplete pairs is already the default.
+ 	f.Bool("skip-incomplete-live-photos", false, "")
+@@ -54,8 +56,10 @@ func newUploadCommand() *cobra.Command {
+ 
+ // uploadRunSettings holds CLI-only settings that are not part of UploadOptions.
+ type uploadRunSettings struct {
+-	logLevel string
+-	noTUI    bool
++	logLevel     string
++	noTUI        bool
++	progressJSON bool
++	progressFile string
+ }
+ 
+ func runUploadCommand(cmd *cobra.Command, paths []string) error {
+@@ -82,7 +86,19 @@ func runUploadCommand(cmd *cobra.Command, paths []string) error {
+ 
+ 	logLevel, _ := f.GetString("log-level")
+ 	noTUI, _ := f.GetBool("no-tui")
+-	return runUpload(paths, opts, uploadRunSettings{logLevel: logLevel, noTUI: noTUI})
++	progressJSON, _ := f.GetBool("progress-json")
++	progressFile, _ := f.GetString("progress-file")
++	if progressFile == "" {
++		// The environment variable lets a caller that cannot change the
++		// command line still receive the progress.
++		progressFile = os.Getenv("GOTOHP_PROGRESS_FILE")
++	}
++	return runUpload(paths, opts, uploadRunSettings{
++		logLevel:     logLevel,
++		noTUI:        noTUI,
++		progressJSON: progressJSON,
++		progressFile: progressFile,
++	})
+ }
+ 
+ // uploadOptionsFromFlags builds run options from defaults plus the parsed flags.

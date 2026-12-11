@@ -116,7 +116,7 @@ function Get-FileHashSafe([string]$path) {
 function Assert-BinaryIntegrity([string]$binPath) {
     if (-not [System.IO.File]::Exists($binPath)) { return }
     $trustedHashes = @{
-        "gotohp-cli-custom.exe"      = "531371f530f977fcdefc464d108ebd3797f4169cab6930f816454d849564b613"
+        "gotohp-cli-custom.exe"      = "96ec8ac92911e4551a53f6cd156245af9924cd5c3708a40ea0a6b155018a09dd"
         "gotohp-cli-x64.exe"         = "c272a285a03aeea02a909f0b74d36f84c4a29c235c8dee47f7de75c83f15d2b1"
         "gotohp-x64.exe"             = "5c3f757b9e6b2ffd83934b59274136cf4e67c000265e2eaaa4f34dca6a821088"
         "gotohp-cli_amd64"           = "945021d5dbc36a96f53121eb4f907ace39d9457cea1b43107ed1986441b29030"
@@ -1639,6 +1639,12 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 $psi.Arguments = ($uploadArgs | ForEach-Object { Format-WindowsArgument $_ }) -join " "
             }
 
+            # The upload engine writes the byte counters the server confirmed
+            # into this file. Older engines ignore the variable and the bar
+            # falls back to an estimate.
+            $progressFile = Join-Path ([System.IO.Path]::GetTempPath()) ("gotohp-progress-{0}.json" -f ([guid]::NewGuid().ToString('N')))
+            try { $psi.EnvironmentVariables["GOTOHP_PROGRESS_FILE"] = $progressFile } catch {}
+
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
@@ -1684,15 +1690,42 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         break
                     }
 
-                    # Adaptive monotonic progression for smooth, realistic upload tracking without unmanaged code
-                    $ratio = 0.0
-                    if ($elapsedSec -lt $estTotalSec) {
-                        $ratio = [Math]::Min(0.90, [Math]::Max(0.01, ($elapsedSec / $estTotalSec) * 0.90))
-                    } else {
-                        $overSec = $elapsedSec - $estTotalSec
-                        $ratio = 0.90 + (0.09 * (1.0 - [Math]::Exp(-$overSec / [Math]::Max(30.0, $estTotalSec))))
+                    # Real counters from the upload engine, when it reports them.
+                    # These are the bytes the server confirmed, so the bar and
+                    # the ETA are facts instead of estimates.
+                    $realUploaded = -1
+                    $realTotal = -1
+                    if ($progressFile) {
+                        try {
+                            $raw = [System.IO.File]::ReadAllText($progressFile)
+                            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                                $state = ConvertFrom-Json $raw
+                                foreach ($entry in $state.files) {
+                                    if ($entry.file -eq $path) {
+                                        $realUploaded = [long]$entry.uploaded
+                                        $realTotal = [long]$entry.total
+                                    }
+                                }
+                            }
+                        } catch {}
                     }
-                    $uploadedBytes = [Math]::Min($fileBytes * 0.99, $fileBytes * $ratio)
+
+                    if ($realUploaded -ge 0 -and $realTotal -gt 0) {
+                        $totalBytes = [double]$realTotal
+                        $uploadedBytes = [double]$realUploaded
+                        $ratio = [Math]::Min(1.0, $uploadedBytes / $totalBytes)
+                    } else {
+                        # Adaptive monotonic progression for smooth, realistic upload tracking without unmanaged code
+                        $ratio = 0.0
+                        if ($elapsedSec -lt $estTotalSec) {
+                            $ratio = [Math]::Min(0.90, [Math]::Max(0.01, ($elapsedSec / $estTotalSec) * 0.90))
+                        } else {
+                            $overSec = $elapsedSec - $estTotalSec
+                            $ratio = 0.90 + (0.09 * (1.0 - [Math]::Exp(-$overSec / [Math]::Max(30.0, $estTotalSec))))
+                        }
+                        $totalBytes = $fileBytes
+                        $uploadedBytes = [Math]::Min($fileBytes * 0.99, $fileBytes * $ratio)
+                    }
 
                     $pct = [Math]::Round($ratio * 100.0, 1)
                     $filled = [int][Math]::Floor($ratio * $barWidth)
@@ -1700,6 +1733,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                     $bar = ("#" * $filled) + ("-" * ($barWidth - $filled))
 
                     $currFormatted = [Math]::Round($uploadedBytes / $unitDiv, 1).ToString("0.0")
+                    $totalNow = [Math]::Round($totalBytes / $unitDiv, 1).ToString("0.0")
                     $pctStr = ($pct.ToString("0.0")).PadLeft(5)
 
                     $timeStr = "$([Math]::Round($elapsedSec, 1).ToString('0.0'))s"
@@ -1708,20 +1742,23 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         $etaStr = ", finalizing..."
                     } elseif ($ratio -gt 0.03 -and $elapsedSec -gt 0.8) {
                         $speedBytes = $uploadedBytes / $elapsedSec
-                        $remainBytes = [Math]::Max(0.0, $fileBytes - $uploadedBytes)
+                        $remainBytes = [Math]::Max(0.0, $totalBytes - $uploadedBytes)
                         if ($speedBytes -gt 1024) {
                             $remainSec = $remainBytes / $speedBytes
                             $etaStr = ", " + (Format-RemainingTime $remainSec)
                         }
                     }
 
-                    $progLine = "  [$bar] $pctStr% | $currFormatted / $totalFormatted $unitName ($timeStr$etaStr)"
+                    $progLine = "  [$bar] $pctStr% | $currFormatted / $totalNow $unitName ($timeStr$etaStr)"
                     Safe-ConsoleWrite ($progLine.PadRight(68))
                 }
             } finally {
                 $script:currentUploadProc = $null
                 if ([System.IO.File]::Exists($portableConfig)) {
                     Protect-FileAcl $portableConfig
+                }
+                if ($progressFile) {
+                    try { Remove-Item -LiteralPath $progressFile -Force -ErrorAction SilentlyContinue } catch {}
                 }
             }
 
