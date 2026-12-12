@@ -7,7 +7,8 @@ where pwsh.exe >nul 2>&1
 if %ERRORLEVEL% equ 0 set "PS_CMD=pwsh.exe -NoProfile -ExecutionPolicy Bypass"
 
 set "CLI_BIN="
-if exist "%~dp0gotohp-cli-x64.exe" set "CLI_BIN=%~dp0gotohp-cli-x64.exe"
+if exist "%~dp0gotohp-cli-custom.exe" set "CLI_BIN=%~dp0gotohp-cli-custom.exe"
+if not defined CLI_BIN if exist "%~dp0gotohp-cli-x64.exe" set "CLI_BIN=%~dp0gotohp-cli-x64.exe"
 if not defined CLI_BIN if exist "%~dp0gotohp-cli.exe" set "CLI_BIN=%~dp0gotohp-cli.exe"
 if not defined CLI_BIN if exist "%~dp0gotohp-x64.exe" set "CLI_BIN=%~dp0gotohp-x64.exe"
 if not defined CLI_BIN if exist "%~dp0gotohp.exe" set "CLI_BIN=%~dp0gotohp.exe"

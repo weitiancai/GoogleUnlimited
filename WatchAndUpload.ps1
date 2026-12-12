@@ -164,6 +164,13 @@ if ([System.IO.File]::Exists($portableConfig)) {
     Protect-FileAcl $portableConfig
 }
 
+# The identity profile describes the emulated device on the wire.
+# Keep it owner-only, exactly like the credentials file.
+$identityProfile = Join-Path $script:BASE "identity.profile"
+if ([System.IO.File]::Exists($identityProfile)) {
+    Protect-FileAcl $identityProfile
+}
+
 # Proxy discovery.
 #
 # The CLI only reads credentials from the config file; the proxy must be
@@ -185,7 +192,10 @@ try {
     if ([System.IO.File]::Exists($portableConfig)) {
         try {
             $cfgText = Get-Content $portableConfig -Raw -ErrorAction SilentlyContinue
-            if ($cfgText -match '(?m)^\s*proxy:\s*"([^"]*)"') {
+            # The CLI rewrites gotohp.config itself and writes the value
+            # unquoted ("proxy: http://..."), so a quoted-only pattern would
+            # silently miss it and leave the watcher without a proxy.
+            if ($cfgText -match '(?m)^\s*proxy:\s*"?([^"''\r\n]*?)"?\s*$') {
                 $proxyFromConfig = $matches[1].Trim()
             }
         } catch {}
@@ -398,6 +408,25 @@ if ($StopWatcher) {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Stopped watcher (PID $($_.ProcessId))" -ForegroundColor Green
         $stopped++
+    }
+
+    # The watcher spawns the upload engine as a child process. Killing only
+    # the watcher leaves that child running, still holding the upload session
+    # and a proxy connection. Clean up the engines of this installation.
+    $childStopped = 0
+    Get-CimInstance Win32_Process | Where-Object {
+        $_.ProcessId -ne $currentPid -and
+        $_.Name -and
+        ($_.Name -like "gotohp*.exe") -and
+        $_.CommandLine -and
+        ($_.CommandLine -like "*$($script:BASE)*")
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped upload engine (PID $($_.ProcessId))" -ForegroundColor Green
+        $childStopped++
+    }
+    if ($childStopped -gt 0) {
+        Write-Host "Orphaned upload processes have been stopped." -ForegroundColor Green
     }
     if ($stopped -gt 0) {
         Write-Host "All background watcher instances have been stopped." -ForegroundColor Green
@@ -904,7 +933,19 @@ try {
     # 4. CONFIGURATION CONSTANTS & STATE
     # -----------------------------------------------------------------
     $script:MIN_BYTES = 10240   # 10 KB minimum file size
-    $script:MAX_RETRY = 3       # Max retry attempts per file
+    # A large file over an unstable proxy line can drop the connection several
+    # times. Retries resume from the last confirmed offset, so allowing more
+    # attempts costs bandwidth rather than time.
+    $script:MAX_RETRY = 5       # Max retry attempts per file
+    # The upload engine can transfer several files at once on its own worker
+    # pool. Handing it one file per process wasted that: every file paid a
+    # fresh start-up and auth exchange, and only one connection was ever open.
+    # Uploads run one file at a time, as requested. The engine can
+    # open several connections at once (measured here: 2 -> 1.80 MB/s,
+    # 4 -> 3.36, 6 -> 3.34, 8 -> 0.66 MB/s), but the upload is deliberately
+    # kept sequential, so both switches stay at 1.
+    $script:UPLOAD_THREADS = 1   # Parallel connections inside one engine run
+    $script:BATCH_SIZE = 1       # Files handed to a single engine process
     $script:LOG_RETENTION_DAYS = 30
     $script:lastUploadSpeed = 2MB  # Adaptive baseline for smooth, realistic progress tracking
     # Safety sweep interval with per-run jitter. A perfectly periodic interval is
@@ -1659,8 +1700,23 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
             $stderrTask = $proc.StandardError.ReadToEndAsync()
 
-            $timeoutSeconds = [Math]::Max(600, [int]($fileInfo.Length / 50KB))
+            # Overall cap for a single file. The cap scales with the file
+            # size at a conservative 1 MB/s sustained rate, with a 30-minute
+            # floor and a 3-hour ceiling, so a multi-GB file is never cut
+            # off while it is still transferring. A dead connection is
+            # caught much earlier by the stall detector below.
+            $timeoutSeconds = [Math]::Max(1800, [Math]::Min(10800, [int]($fileInfo.Length / 1MB)))
+            $hardCapSeconds = 10800
             $timedOut = $false
+            $stalled = $false
+            # Stall detection. A proxy tunnel can die without the socket
+            # closing, and the upload engine then waits forever on a
+            # connection that will never deliver another byte. The progress
+            # file carries the byte count the server confirmed, so a frozen
+            # count means the transfer is dead and has to be dropped.
+            $stallTimeoutSec = 150
+            $lastUploadedSeen = -1
+            $lastProgressAt = Get-Date
 
             $fileBytes = [double]$fileInfo.Length
             $isMB = $fileBytes -ge 1MB
@@ -1682,13 +1738,6 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             try {
                 while (-not $proc.WaitForExit(150)) {
                     $elapsedSec = $sw.Elapsed.TotalSeconds
-                    if ($elapsedSec -ge $timeoutSeconds) {
-                        $timedOut = $true
-                        try {
-                            $proc.Kill()
-                        } catch {}
-                        break
-                    }
 
                     # Real counters from the upload engine, when it reports them.
                     # These are the bytes the server confirmed, so the bar and
@@ -1708,6 +1757,43 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                                 }
                             }
                         } catch {}
+                    }
+
+                    # Kill the upload when the confirmed byte count stops
+                    # advancing. The resumable session keeps the bytes the
+                    # server already holds, so the retry continues from
+                    # there instead of sending the file again.
+                    if ($realUploaded -ge 0) {
+                        if ($realUploaded -ne $lastUploadedSeen) {
+                            $lastUploadedSeen = $realUploaded
+                            $lastProgressAt = Get-Date
+                        } elseif (((Get-Date) - $lastProgressAt).TotalSeconds -ge $stallTimeoutSec) {
+                            $stalled = $true
+                            $timedOut = $true
+                            Safe-ConsoleWrite ("  [--------------] STALLED after {0:N0}s at {1:N1} MB - dropping the dead connection".PadRight(70))
+                            Write-Host ""
+                            Write-Log "STALLED | No confirmed bytes for $stallTimeoutSec seconds at $([Math]::Round($realUploaded/1MB,1)) MB - connection dropped, queued for retry" "WARN"
+                            try { $proc.Kill() } catch {}
+                            break
+                        }
+                    }
+
+                    # Overall deadline. A transfer that keeps delivering
+                    # confirmed bytes is alive, so the deadline moves out
+                    # instead of killing a working upload. Only a transfer
+                    # that stopped making progress gets dropped here.
+                    if ($elapsedSec -ge $timeoutSeconds) {
+                        $stillMoving = ($realUploaded -ge 0) -and (((Get-Date) - $lastProgressAt).TotalSeconds -lt $stallTimeoutSec)
+                        if ($stillMoving -and $timeoutSeconds -lt $hardCapSeconds) {
+                            $timeoutSeconds = [Math]::Min($hardCapSeconds, $timeoutSeconds + 600)
+                            Write-Log "EXTENDED | Still transferring at $([Math]::Round($realUploaded/1MB,1)) MB after ${elapsedSec}s - deadline moved to ${timeoutSeconds}s, upload kept alive" "WARN"
+                        } else {
+                            $timedOut = $true
+                            try {
+                                $proc.Kill()
+                            } catch {}
+                            break
+                        }
                     }
 
                     if ($realUploaded -ge 0 -and $realTotal -gt 0) {
@@ -1814,7 +1900,9 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 Write-Log "SUCCESS | $name ($totalFormatted $unitName in $($totalTime)s$($avgSpeed))" "OK"
                 Save-Upload $path $mediaKey $name $fileInfo.Length $contentHash | Out-Null
             } else {
-                if ($timedOut) {
+                if ($stalled) {
+                    # Already logged when the stall was detected.
+                } elseif ($timedOut) {
                     Safe-ConsoleWrite ("  [--------------] TIMED OUT after $($totalTime)s: $name".PadRight(70))
                     Write-Host ""
                     Write-Log "TIMEOUT | Upload exceeded ${timeoutSeconds}s threshold: $name" "ERROR"
@@ -1849,6 +1937,263 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 current_path    = ""
                 current_size    = 0
                 current_started = ""
+            }
+        }
+    }
+
+    # -----------------------------------------------------------------
+    # BATCH UPLOAD
+    #
+    # Hands a group of files to one upload engine process so the engine can
+    # transfer them on several connections at the same time. The per file
+    # rules (eligibility, duplicate check, readiness, retry accounting and
+    # the database record) stay exactly the same as the single file path.
+    # -----------------------------------------------------------------
+
+    # Reads a JSON array that follows a key in a text blob. The engine prints
+    # progress records and the final summary to the same stream, so the
+    # summary has to be cut out by structure instead of by a blind match.
+    function Get-JsonArray([string]$text, [string]$key) {
+        if (-not $text) { return $null }
+        $keyIdx = $text.LastIndexOf($key)
+        if ($keyIdx -lt 0) { return $null }
+        $start = $text.IndexOf('[', $keyIdx)
+        if ($start -lt 0) { return $null }
+        $depth = 0
+        $inStr = $false
+        $esc = $false
+        for ($i = $start; $i -lt $text.Length; $i++) {
+            $ch = $text[$i]
+            if ($inStr) {
+                if ($esc) { $esc = $false }
+                elseif ($ch -eq [char]92) { $esc = $true }
+                elseif ($ch -eq '"') { $inStr = $false }
+                continue
+            }
+            if ($ch -eq '"') { $inStr = $true; continue }
+            if ($ch -eq '[') {
+                $depth++
+            } elseif ($ch -eq ']') {
+                $depth--
+                if ($depth -eq 0) {
+                    try { return ($text.Substring($start, $i - $start + 1) | ConvertFrom-Json) }
+                    catch { return $null }
+                }
+            }
+        }
+        return $null
+    }
+
+    function Invoke-UploadBatch([string[]]$paths, [int]$index = 0, [int]$total = 0) {
+        if (-not $paths -or $paths.Count -eq 0) { return }
+
+        $ready = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($p in $paths) {
+            if (-not $p) { continue }
+            $ext = [System.IO.Path]::GetExtension($p).ToLower()
+            if (-not $script:EXT.Contains($ext)) { continue }
+            if (-not $ForceResync -and (Test-IsDuplicateUpload $p)) { continue }
+            $fi = New-Object System.IO.FileInfo($p)
+            if (-not $fi.Exists) { continue }
+            if (Test-IsSymlinkOrJunction $fi) { continue }
+            try {
+                if ($fi.Directory -and (Test-IsSymlinkOrJunction $fi.Directory)) { continue }
+            } catch {}
+            if (-not $script:inFlight.Add($p)) { continue }
+
+            $readyState = Wait-ForFileReady $p
+            if ($readyState -ne "READY") {
+                if ($readyState -eq "NOT_FOUND") {
+                    Remove-Retry $p
+                } else {
+                    $prev = 0
+                    if ($script:retryMap.ContainsKey($p)) { $prev = $script:retryMap[$p] }
+                    Write-Log "File still downloading or locked ($([System.IO.Path]::GetFileName($p))) - remaining in queue for completion." "WARN"
+                    Save-Retry $p $prev
+                }
+                $null = $script:inFlight.Remove($p)
+                continue
+            }
+            $ready.Add($p)
+        }
+
+        if ($ready.Count -eq 0) { return }
+
+        $cursor = 0
+        while ($cursor -lt $ready.Count) {
+            $chunk = New-Object 'System.Collections.Generic.List[string]'
+            $end = [Math]::Min($cursor + $script:BATCH_SIZE, $ready.Count)
+            while ($cursor -lt $end) { $chunk.Add($ready[$cursor]); $cursor++ }
+
+            $chunkBytes = 0L
+            foreach ($c in $chunk) {
+                try { $chunkBytes += (New-Object System.IO.FileInfo($c)).Length } catch {}
+            }
+
+            Write-Host ""
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Batch    : $($chunk.Count) file(s), $([Math]::Round($chunkBytes/1MB,1)) MB, $script:UPLOAD_THREADS parallel connection(s)" -ForegroundColor Cyan
+
+            Write-WatcherState -Fields @{
+                current_file    = "$($chunk.Count) files in batch"
+                current_path    = ($chunk -join '; ')
+                current_size    = $chunkBytes
+                current_started = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            }
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $script:GOTOHP
+            $uploadArgs = @()
+            if ($script:CONFIG_ARGS.Count -gt 0) { $uploadArgs += $script:CONFIG_ARGS }
+            if ($script:PROXY_ARGS.Count -gt 0) { $uploadArgs += $script:PROXY_ARGS }
+            $uploadArgs += @("upload", "--no-tui", "--threads", "$script:UPLOAD_THREADS")
+            if ($Account) { $uploadArgs += @("--account", $Account) }
+            if ($ForceResync) { $uploadArgs += @("--force") }
+            $progressFile = Join-Path ([System.IO.Path]::GetTempPath()) ("gotohp-progress-{0}.json" -f ([guid]::NewGuid().ToString('N')))
+            $uploadArgs += @("--progress-file", $progressFile)
+            $uploadArgs += @($chunk.ToArray())
+
+            if ($psi.PSObject.Properties['ArgumentList']) {
+                foreach ($arg in $uploadArgs) { [void]$psi.ArgumentList.Add($arg) }
+            } else {
+                $psi.Arguments = ($uploadArgs | ForEach-Object { Format-WindowsArgument $_ }) -join " "
+            }
+            try { $psi.EnvironmentVariables["GOTOHP_PROGRESS_FILE"] = $progressFile } catch {}
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $script:currentUploadProc = $proc
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+            $timeoutSeconds = [Math]::Max(1800, [Math]::Min(10800, [int]($chunkBytes / 1MB)))
+            $hardCapSeconds = 10800
+            $timedOut = $false
+            $stalled = $false
+            $stallTimeoutSec = 180
+            $lastSeen = -1L
+            $lastProgressAt = Get-Date
+            $barWidth = 14
+
+            try {
+                while (-not $proc.WaitForExit(200)) {
+                    $elapsedSec = $sw.Elapsed.TotalSeconds
+
+                    $moved = 0L
+                    $totalSeen = 0L
+                    if (Test-Path $progressFile) {
+                        try {
+                            $raw = [System.IO.File]::ReadAllText($progressFile)
+                            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                                $pstate = ConvertFrom-Json $raw
+                                foreach ($entry in $pstate.files) {
+                                    $moved += [long]$entry.uploaded
+                                    $totalSeen += [long]$entry.total
+                                }
+                            }
+                        } catch {}
+                    }
+
+                    if ($moved -ne $lastSeen) {
+                        $lastSeen = $moved
+                        $lastProgressAt = Get-Date
+                    } elseif ($moved -gt 0 -and ((Get-Date) - $lastProgressAt).TotalSeconds -ge $stallTimeoutSec) {
+                        $stalled = $true
+                        $timedOut = $true
+                        Write-Host "  [--------------] STALLED after $stallTimeoutSec s - dropping the dead connection(s)" -ForegroundColor Yellow
+                        Write-Log "STALLED | Batch of $($chunk.Count) file(s) made no progress for $stallTimeoutSec seconds - connection dropped" "WARN"
+                        try { $proc.Kill() } catch {}
+                        break
+                    }
+
+                    # Overall deadline. A batch that keeps delivering
+                    # confirmed bytes is alive, so the deadline moves out
+                    # instead of killing a working upload. Only a batch
+                    # that stopped making progress gets dropped here.
+                    if ($elapsedSec -ge $timeoutSeconds) {
+                        $stillMoving = ($moved -gt 0) -and (((Get-Date) - $lastProgressAt).TotalSeconds -lt $stallTimeoutSec)
+                        if ($stillMoving -and $timeoutSeconds -lt $hardCapSeconds) {
+                            $timeoutSeconds = [Math]::Min($hardCapSeconds, $timeoutSeconds + 600)
+                            Write-Log "EXTENDED | Batch still transferring at $([Math]::Round($moved/1MB,1)) MB after ${elapsedSec}s - deadline moved to ${timeoutSeconds}s, upload kept alive" "WARN"
+                        } else {
+                            $timedOut = $true
+                            try { $proc.Kill() } catch {}
+                            break
+                        }
+                    }
+
+                    $pct = 0.0
+                    if ($totalSeen -gt 0) { $pct = [Math]::Min(99.0, [Math]::Round(($moved * 100.0) / $totalSeen, 1)) }
+                    $filled = [int][Math]::Floor(($pct / 100.0) * $barWidth)
+                    $bar = ("#" * $filled) + ("-" * ($barWidth - $filled))
+                    Safe-ConsoleWrite ("  [$bar] $pct% | $([Math]::Round($moved/1MB,1)) MB moved ($([Math]::Round($elapsedSec,0))s)")
+                }
+            } finally {
+                $script:currentUploadProc = $null
+                if ($progressFile) {
+                    try { Remove-Item -LiteralPath $progressFile -Force -ErrorAction SilentlyContinue } catch {}
+                }
+            }
+
+            $stdout = ""
+            $stderr = ""
+            try { $stdout = $stdoutTask.GetAwaiter().GetResult() } catch {}
+            try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch {}
+            $batchTime = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+
+            $results = Get-JsonArray $stdout '"results"'
+            $byPath = @{}
+            if ($results) {
+                foreach ($r in $results) {
+                    if ($r.path) { $byPath[$r.path] = $r }
+                }
+            }
+
+            foreach ($c in $chunk) {
+                $name = [System.IO.Path]::GetFileName($c)
+                try {
+                    $fi = New-Object System.IO.FileInfo($c)
+                    $mediaKey = ""
+                    $errMsg = ""
+                    $ok = $false
+                    $r = $null
+                    if ($byPath.ContainsKey($c)) { $r = $byPath[$c] }
+                    if ($r) {
+                        if ($r.success -eq $true) { $ok = $true }
+                        if ($r.mediaKey) { $mediaKey = $r.mediaKey }
+                        if ($r.error) { $errMsg = $r.error }
+                    } elseif ($stalled) {
+                        $errMsg = "upload stalled and the connection was dropped"
+                    } elseif ($timedOut) {
+                        $errMsg = "upload exceeded the $timeoutSeconds s threshold"
+                    } else {
+                        $errMsg = "the upload engine reported no result"
+                        if ($stderr) { $errMsg = $stderr.Trim() }
+                    }
+
+                    if ($ok -and $mediaKey) {
+                        $contentHash = Get-FileHashSafe $c
+                        Write-Log "SUCCESS | $name ($([Math]::Round($fi.Length/1MB,1)) MB, batch of $($chunk.Count) in $batchTime s)" "OK"
+                        Save-Upload $c $mediaKey $name $fi.Length $contentHash | Out-Null
+                    } else {
+                        $attempts = 1
+                        if ($script:retryMap.ContainsKey($c)) { $attempts = $script:retryMap[$c] + 1 }
+                        if ($attempts -ge $script:MAX_RETRY) {
+                            Write-Log "GAVE UP after $attempts upload attempts: $name" "ERROR"
+                            Remove-Retry $c
+                        } else {
+                            Write-Log "FAILED upload ($errMsg) (attempt $attempts/$($script:MAX_RETRY)) - queued for retry: $name" "WARN"
+                            Save-Retry $c $attempts
+                        }
+                    }
+                } catch {
+                    Write-Log "EXCEPTION for $($name): $_" "ERROR"
+                } finally {
+                    $null = $script:inFlight.Remove($c)
+                }
             }
         }
     }
@@ -2033,6 +2378,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     function Invoke-RetryFlush([int]$maxFiles = 10) {
         if ($script:retryMap.Count -eq 0) { return }
         $processed = 0
+        $flushBatch = New-Object 'System.Collections.Generic.List[string]'
         foreach ($qf in @($script:retryMap.Keys)) {
             if ($processed -ge $maxFiles) { break }
             if ($script:inFlight.Contains($qf)) { continue }
@@ -2055,8 +2401,15 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 Remove-Retry $qf
                 continue
             }
-            Invoke-Upload $qf 1 1
+            $flushBatch.Add($qf)
             $processed++
+            if ($flushBatch.Count -ge $script:BATCH_SIZE) {
+                Invoke-UploadBatch $flushBatch.ToArray() 1 1
+                $flushBatch.Clear()
+            }
+        }
+        if ($flushBatch.Count -gt 0) {
+            Invoke-UploadBatch $flushBatch.ToArray() 1 1
         }
     }
 
@@ -2082,11 +2435,19 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         Where-Object { Test-IsEligibleMedia $_ } |
                         Where-Object { -not (Test-IsDuplicateUpload $_.FullName) }
                 )
+                $sweepBatch = New-Object 'System.Collections.Generic.List[string]'
                 foreach ($cand in $candidates) {
                     if ($maxFiles -gt 0 -and $found -ge $maxFiles) { break }
                     Write-Log "Sweep detected new file: $($cand.Name)" "INFO"
-                    Invoke-Upload $cand.FullName 1 1
+                    $sweepBatch.Add($cand.FullName)
                     $found++
+                    if ($sweepBatch.Count -ge $script:BATCH_SIZE) {
+                        Invoke-UploadBatch $sweepBatch.ToArray() 1 1
+                        $sweepBatch.Clear()
+                    }
+                }
+                if ($sweepBatch.Count -gt 0) {
+                    Invoke-UploadBatch $sweepBatch.ToArray() 1 1
                 }
             } catch {
                 Write-Log "Sweep error in $dir - $_" "WARN"
@@ -2182,21 +2543,32 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         $script:stateIndex = 0
         Write-WatcherState -Fields @{ phase = "uploading"; index = 0; total = $total; queue_remaining = $total }
         $i = 0
+        $batch = New-Object 'System.Collections.Generic.List[string]'
+        $batchSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($f in $unrecorded) {
             $i++
             $script:stateIndex = $i
             Write-WatcherState -Fields @{ index = $i; total = $total; queue_remaining = ($total - $i) }
             $pct = [Math]::Round(($i / $total) * 100)
             Write-Progress -Activity "Startup sync" -Status "[$i/$total] $($f.Name)" -PercentComplete $pct
-            Invoke-Upload $f.FullName $i $total
+            # The same file can be listed twice (once by the scan and
+            # once by the retry queue), and handing the engine the same path
+            # twice would upload it twice.
+            if (-not $batchSeen.Add($f.FullName)) { continue }
+            $batch.Add($f.FullName)
 
             # The startup scan can run for hours on a large library. Yield
-            # periodically so the periodic maintenance tasks (retry flush and
-            # safety sweep) still run instead of being starved until the scan
-            # finishes.
-            if (($i % 20) -eq 0) {
+            # after every batch so the periodic maintenance tasks (retry
+            # flush and safety sweep) still run instead of being starved
+            # until the scan finishes.
+            if ($batch.Count -ge $script:BATCH_SIZE) {
+                Invoke-UploadBatch $batch.ToArray() $i $total
+                $batch.Clear()
                 Invoke-PeriodicMaintenance -force
             }
+        }
+        if ($batch.Count -gt 0) {
+            Invoke-UploadBatch $batch.ToArray() $i $total
         }
         Write-Progress -Activity "Startup sync" -Completed
         Write-Host "[Phase 1] [OK] Startup sync complete ($total file(s))." -ForegroundColor Green

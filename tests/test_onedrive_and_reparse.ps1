@@ -115,6 +115,12 @@ try {
     if ($hasOneDrive) {
         $oneDriveInfo = New-Object System.IO.DirectoryInfo($oneDrivePath)
         $isReparse = [bool]($oneDriveInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if (-not $isReparse) {
+            # The folder exists but is a plain directory, so the OneDrive
+            # client is not linked on this host and there is no cloud
+            # reparse point to verify.
+            Write-Host "  [SKIP] OneDrive folder exists but is not a cloud reparse point (client not linked on this host)" -ForegroundColor Gray
+        } else {
         Assert-Condition ($isReparse -eq $true) "OneDrive directory possesses ReparsePoint attribute"
         Assert-Condition (-not (Test-IsSymlinkOrJunction $oneDriveInfo)) "OneDrive directory is NOT falsely blocked as a symlink/junction"
 
@@ -126,6 +132,7 @@ try {
                 if (Test-IsSymlinkOrJunction $item) { $allValid = $false }
             }
             Assert-Condition $allValid "Existing OneDrive files with ReparsePoint attributes are NOT falsely blocked as symlinks"
+        }
         }
     } else {
         Write-Host "  [SKIP] OneDrive directory not present in current user profile" -ForegroundColor Gray
