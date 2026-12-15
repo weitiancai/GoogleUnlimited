@@ -1,0 +1,42 @@
+{
+  "_comment": "复制为 config.json 后按需修改。密码建议改用环境变量 MEDIA_DB_PASS，避免明文落盘。",
+  "db": {
+    "host": "124.70.184.102",
+    "port": 3306,
+    "user": "root",
+    "password": "",
+    "database": "collect",
+    "table": "menu"
+  },
+  "collect_filter_ext": true,
+  "collect_min_bytes": 1048576,
+  "fill_f_size": true,
+  "dedup_title": false,
+  "dedupe": {
+    "_comment": "dup_action: rename=重复片改名 *.dupkeep 退出上传队列（默认，可逆） / delete=直接删除 / keep=原地保留但会被再次上传",
+    "enabled": true,
+    "dup_action": "rename",
+    "check_segments": true,
+    "on_db_error": "stop",
+    "verify_local": true
+  },
+  "split": {
+    "size": "500MB",
+    "script": "split/split_folder.py",
+    "recursive": true,
+    "keep_source": false
+  },
+  "upload": {
+    "home": "C:\\Users\\17119\\GoogleUnlimited",
+    "bat": "C:\\Users\\17119\\GoogleUnlimited\\GoogleUnlimited.bat",
+    "watch_dirs_file": "C:\\Users\\17119\\GoogleUnlimited\\watch_dirs.txt",
+    "watcher_state": "C:\\Users\\17119\\GoogleUnlimited\\watcher_state.json",
+    "watcher_script": "C:\\Users\\17119\\GoogleUnlimited\\WatchAndUpload.ps1",
+    "ensure_running": true
+  },
+  "auto": {
+    "stable_minutes": 10,
+    "min_mb": 10
+  },
+  "python": "C:\\Python312\\python.exe"
+}
