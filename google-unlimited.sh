@@ -27,8 +27,16 @@ LAST_UPLOAD_SPEED=0
 CURRENT_UPLOAD_PID=""
 CURRENT_UPLOAD_TMP=""
 
+# How many times a file may be re-queued before it is dropped from the
+# retry queue. A single Google Photos file in this setup is ~500 MB and
+# takes 15-30 minutes to transfer, so the transfer regularly breaks for
+# reasons outside our control (proxy reset, stalled tunnel). With the old
+# limit of 3, a single bad network hour was enough to discard a file
+# permanently. Raise the cap and make it overridable.
+MAX_UPLOAD_ATTEMPTS="${GU_MAX_UPLOAD_ATTEMPTS:-10}"
+
 # Supported media extensions regex
-MEDIA_EXT_REGEX='^(jpg|jpeg|png|heic|heif|webp|gif|bmp|tiff|tif|svg|ico|jfif|avif|dng|raw|cr2|cr3|nef|arw|orf|rw2|pef|srw|raf|mp4|mov|mkv|avi|m4v|3gp|3g2|wmv|webm|mpg|mpeg|mts|m2ts|ts|flv|vob)$'
+MEDIA_EXT_REGEX='^(jpg|jpeg|png|heic|heif|webp|gif|bmp|tiff|tif|jfif|avif|dng|raw|cr2|cr3|nef|arw|orf|rw2|pef|srw|raf|mp4|mov|mkv|avi|m4v|3gp|3g2|wmv|webm|mpg|mpeg|mts|m2ts|ts|flv|vob)$'
 
 is_media_file() {
     local fpath="$1"
@@ -180,8 +188,82 @@ compute_content_hash() {
     fi
 }
 
+# 取文件 mtime（epoch 秒）。
+#
+# 用途：判定「文件在上传之后有没有被改动过」。只要大小和 mtime 都没变，
+# 就说明文件自上传以来没被动过，可以直接认定已上传，省掉读盘算哈希。
+# macOS 用 stat -f %m，Linux 用 stat -c %Y；取不到就返回 0（表示"未知"，
+# 走保守路径，仍然算哈希）。
+file_mtime() {
+    local fpath="$1"
+    local m
+    m=$(stat -c%Y "$fpath" 2>/dev/null || stat -f%m "$fpath" 2>/dev/null || echo 0)
+    case "$m" in
+        ''|*[!0-9]*) echo 0 ;;
+        *) echo "$m" ;;
+    esac
+}
+
+# 取某个上传进程所有 socket 的累计流量（字节）。
+#
+# macOS 的 netstat -v 会为每条连接打印累计收发字节（第 8 列），并带上持有
+# 该 socket 的进程名:pid。用它做「还有没有在传」的判据：数字在涨就说明
+# 连接还在传输，哪怕速度只有 140 KB/s；长时间一个字节都不涨，才是真的死了。
+upload_socket_bytes() {
+    local pid="$1"
+    local gpid
+    gpid="$(pgrep -P "$pid" 2>/dev/null | head -1)"
+    [ -z "$gpid" ] && gpid="$pid"
+    netstat -anv -p tcp 2>/dev/null \
+        | grep -E "gotohp[^ ]*:${gpid}[[:space:]]" \
+        | awk '{s += $8} END {print s+0}'
+}
+
 escape_sqlite_literal() {
     printf '%s' "$1" | sed "s/'/''/g"
+}
+
+# Extract a field from the uploader's JSON summary.
+#
+# The summary embeds the upstream error verbatim, and that error contains an
+# escaped quote inside the URL, e.g.
+#   "error": "error uploading file: ... Post \"https://android.googleapis.com/auth\": ..."
+# Matching the field with grep -o '"error": *"[^"]*"' stops at that escaped
+# quote, so the recorded message was cut off exactly where the useful part
+# begins and the real cause was never stored. Parse the JSON instead.
+parse_upload_json() {
+    local json_text="$1"
+    local field="$2"
+    printf '%s' "$json_text" | python3 -c '
+import json, sys
+
+field = sys.argv[1]
+raw = sys.stdin.read()
+
+# The uploader may print log lines before the JSON summary, and a log line
+# can contain a brace. Walk forward to the first brace that starts a
+# decodable JSON document.
+decoder = json.JSONDecoder()
+doc = None
+idx = raw.find("{")
+while idx >= 0:
+    try:
+        doc, _ = decoder.raw_decode(raw[idx:])
+        break
+    except Exception:
+        idx = raw.find("{", idx + 1)
+if doc is None:
+    sys.exit(0)
+
+results = doc.get("results") if isinstance(doc, dict) else None
+if isinstance(results, list):
+    for item in results:
+        if isinstance(item, dict) and item.get(field):
+            print(item[field])
+            sys.exit(0)
+if isinstance(doc, dict) and doc.get(field):
+    print(doc[field])
+' "$field" 2>/dev/null
 }
 
 get_trusted_checksum() {
@@ -251,7 +333,9 @@ do_verify() {
 # BINARY & CONFIG DISCOVERY
 # ---------------------------------------------------------------------
 get_gotohp_bin() {
-    local cands=("$SCRIPT_DIR/gotohp-cli")
+    # A locally built, identity-customised binary takes precedence over the
+    # upstream release so uploads present this machine's own device profile.
+    local cands=("$SCRIPT_DIR/gotohp-cli-custom" "$SCRIPT_DIR/gotohp-cli")
     if [ "$OS" = "Darwin" ]; then
         cands+=("$SCRIPT_DIR/gotohp-cli-macos-universal" "$SCRIPT_DIR/gotohp-cli-macos")
     else
@@ -388,6 +472,9 @@ EOF
     sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN file_name TEXT;" 2>/dev/null || true
     sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN file_size INTEGER;" 2>/dev/null || true
     sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN content_hash TEXT;" 2>/dev/null || true
+    # mtime：用于「文件在上传之后是否被改动过」的快速判定。大小 + mtime 都
+    # 没变即可认定文件没动过，省掉每次扫描都读全盘算哈希的开销。
+    sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN file_mtime INTEGER;" 2>/dev/null || true
     sqlite3 "$DB" "CREATE INDEX IF NOT EXISTS idx_uploads_file ON uploads(file_name, file_size);" 2>/dev/null || true
     sqlite3 "$DB" "CREATE INDEX IF NOT EXISTS idx_uploads_hash ON uploads(content_hash);" 2>/dev/null || true
 }
@@ -424,20 +511,36 @@ is_uploaded() {
     # 1. Exact path match: verify file size and hash haven't changed since previous upload
     local exact_row
     exact_row=$(sqlite3 "$DB" <<EOF 2>/dev/null || true
-SELECT file_size || '|' || COALESCE(content_hash, '') FROM uploads WHERE path = '$escaped_path' LIMIT 1;
+SELECT file_size || '|' || COALESCE(content_hash, '') || '|' || COALESCE(file_mtime, 0) FROM uploads WHERE path = '$escaped_path' LIMIT 1;
 EOF
 )
     if [ -n "$exact_row" ]; then
         local prev_size="${exact_row%%|*}"
-        local prev_hash="${exact_row#*|}"
+        local rest_row="${exact_row#*|}"
+        local prev_hash="${rest_row%%|*}"
+        local prev_mtime="${rest_row#*|}"
         if [ "$prev_size" -gt 0 ] && [ "$fsize" -gt 0 ] && [ "$prev_size" -ne "$fsize" ]; then
             return 1
+        fi
+        local cur_mtime
+        cur_mtime="$(file_mtime "$fpath")"
+        # 快速通道：大小一致 + mtime 与上传时记录的一致 → 文件自上传以来没被
+        # 改动过，不必读盘算哈希。原实现每次扫描 / 每次 sweep 都要把整个
+        # 监听目录（本机约 93GB / 1.1 万个文件）读一遍，启动被拖成十分钟量级。
+        # GU_FORCE_HASH=1 可强制走完整哈希校验。
+        if [ "${GU_FORCE_HASH:-0}" != "1" ] && [ "${prev_mtime:-0}" -gt 0 ] 2>/dev/null \
+           && [ "$cur_mtime" -gt 0 ] && [ "$cur_mtime" = "$prev_mtime" ]; then
+            return 0
         fi
         if [ -n "$prev_hash" ]; then
             local cur_hash
             cur_hash="$(compute_content_hash "$fpath")"
             if [ -n "$cur_hash" ] && [ "$cur_hash" != "$prev_hash" ]; then
                 return 1
+            fi
+            # 内容没变 → 把基准 mtime 刷新成当前值，之后就能走快速通道
+            if [ "$cur_mtime" -gt 0 ] && [ "$cur_mtime" != "$prev_mtime" ]; then
+                sqlite3 "$DB" "UPDATE uploads SET file_mtime = $cur_mtime WHERE path = '$escaped_path';" 2>/dev/null || true
             fi
         fi
         return 0
@@ -499,13 +602,16 @@ save_upload() {
     chash="$(compute_content_hash "$fpath")"
     local escaped_hash
     escaped_hash="$(escape_sqlite_literal "$chash")"
+    # 记下上传时的 mtime，之后 is_uploaded 用它做快速判定
+    local fmtime
+    fmtime="$(file_mtime "$fpath")"
 
     if ! [[ "$fsize" =~ ^[0-9]+$ ]]; then
         fsize=0
     fi
 
     sqlite3 "$DB" << EOF
-INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash) VALUES ('$escaped_path', '$escaped_mkey', '$escaped_name', $fsize, '$escaped_hash');
+INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash, file_mtime) VALUES ('$escaped_path', '$escaped_mkey', '$escaped_name', $fsize, '$escaped_hash', $fmtime);
 DELETE FROM retry_queue WHERE path = '$escaped_path';
 EOF
 }
@@ -532,18 +638,34 @@ DELETE FROM retry_queue WHERE path = '$escaped_path';
 EOF
 }
 
+# flush_retry_queue [max_files]
+# max_files=0 (default) drains the whole queue. A positive value caps the work
+# so the caller can yield back to its own loop instead of blocking for hours.
 flush_retry_queue() {
-    local retry_list
-    retry_list=$(sqlite3 "$DB" "SELECT path FROM retry_queue WHERE attempts < 3;" 2>/dev/null || true)
+    local max_files="${1:-0}"
+    local retry_list served=0
+    retry_list=$(sqlite3 "$DB" "SELECT path FROM retry_queue WHERE attempts < $MAX_UPLOAD_ATTEMPTS;" 2>/dev/null || true)
     [ -z "$retry_list" ] && return
     while IFS= read -r rfile; do
         [ -z "$rfile" ] && continue
+        if [ "$max_files" -gt 0 ] && [ "$served" -ge "$max_files" ]; then
+            break
+        fi
+        served=$((served + 1))
         if [ -f "$rfile" ]; then
             local rfname
             rfname="$(basename "$rfile")"
             local rsize_bytes
             rsize_bytes=$(stat -c%s "$rfile" 2>/dev/null || stat -f%z "$rfile" 2>/dev/null || echo 0)
-            if ! is_uploaded "$rfile" "$rfname" "$rsize_bytes"; then
+            if is_uploaded "$rfile" "$rfname" "$rsize_bytes"; then
+                # Already in the library. A stale retry row can survive here
+                # when several watcher instances race: one records the
+                # successful upload and clears the row, another re-queues the
+                # same path afterwards. Without this cleanup the counter stays
+                # frozen forever and "Pending Retries" never drops even though
+                # nothing is left to upload.
+                remove_retry "$rfile"
+            else
                 invoke_upload "$rfile"
             fi
         else
@@ -757,6 +879,13 @@ do_status() {
     echo -e "${CYAN}==========================================================${NC}"
     echo -e "${GREEN}  *  Google Photos Sync Status${NC}"
     echo -e "${GRAY}  Database: $DB${NC}"
+    local _bin _ident
+    _bin="$(get_gotohp_bin 2>/dev/null)"
+    echo -e "${GRAY}  Binary  : ${_bin##*/}${NC}"
+    if [ "${_bin##*/}" = "gotohp-cli-custom" ]; then
+        _ident="$("$_bin" identity 2>/dev/null | sed -n 's/^  model          : //p' | head -1)"
+        echo -e "${GRAY}  Identity: ${_ident:-?}${NC}"
+    fi
     echo -e "${CYAN}==========================================================${NC}"
 
     local total_count
@@ -954,6 +1083,17 @@ do_enable_startup() {
         <string>$SCRIPT_DIR/google-unlimited.sh</string>
         <string>watch</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HTTPS_PROXY</key>
+        <string>${GU_PROXY:-http://127.0.0.1:7897}</string>
+        <key>HTTP_PROXY</key>
+        <string>${GU_PROXY:-http://127.0.0.1:7897}</string>
+        <key>NO_PROXY</key>
+        <string>localhost,127.0.0.1,::1,*.local</string>
+    </dict>
     <key>WorkingDirectory</key>
     <string>$SCRIPT_DIR</string>
     <key>RunAtLoad</key>
@@ -1206,8 +1346,27 @@ EOF
     local total_formatted
     total_formatted=$(awk -v b="$size_bytes" -v d="$unit_div" 'BEGIN { printf "%.1f", b / d }')
 
-    local timeout_seconds=$(( size_bytes / 51200 ))
-    [ "$timeout_seconds" -lt 600 ] && timeout_seconds=600
+    # Upload watchdog.
+    #
+    # Two independent guards, because a single "total time" limit cannot tell a
+    # dead connection apart from a slow one:
+    #
+    #   1) stall guard (primary) - the socket stops carrying any bytes for
+    #      STALL_SECONDS → the connection is dead → kill it. This is measured
+    #      from the socket byte counters, so a transfer that crawls at
+    #      140 KB/s but keeps moving is never killed.
+    #   2) total-time cap (backstop) - generous, sized for the slowest
+    #      legitimate transfer observed on this link (~140 KB/s, i.e. ~60 min
+    #      for a 500 MB file).
+    #
+    # A previous version used a 21 minute total-time cap. That was wrong: the
+    # files that need 40-60 minutes were killed over and over, each retry
+    # starting from zero, which is a livelock (one whole day, 26 timeouts,
+    # zero successful uploads).
+    local timeout_seconds=$(( size_bytes / 102400 ))
+    [ "$timeout_seconds" -lt 1800 ] && timeout_seconds=1800
+    [ "$timeout_seconds" -gt 10800 ] && timeout_seconds=10800
+    local stall_seconds="${GU_STALL_SECONDS:-600}"
 
     local est_speed
     if [ "$size_bytes" -gt 1073741824 ]; then
@@ -1222,7 +1381,16 @@ EOF
     est_total_sec=$(awk -v b="$size_bytes" -v s="$est_speed" 'BEGIN { t = b / s; if (t < 3.0) t = 3.0; printf "%.1f", t }')
 
     local out_tmp
-    out_tmp="$(mktemp "${TMPDIR:-/tmp}/gotohp_up_XXXXXX.log")"
+    # macOS/BSD mktemp requires the template to END with the X placeholders.
+    # A trailing suffix such as ".log" makes it fall back to the literal path,
+    # so a single killed upload would leave that file behind and break every
+    # later upload until it is removed by hand. Use a valid template, and fall
+    # back to plain mktemp if the platform disagrees.
+    out_tmp="$(mktemp "${TMPDIR%/}/gotohp_up.XXXXXX" 2>/dev/null || mktemp 2>/dev/null || true)"
+    if [ -z "$out_tmp" ] || [ ! -f "$out_tmp" ]; then
+        out_tmp="/tmp/gotohp_up.$$.log"
+        : > "$out_tmp" 2>/dev/null || out_tmp="/dev/null"
+    fi
     chmod 600 "$out_tmp" 2>/dev/null || true
     CURRENT_UPLOAD_TMP="$out_tmp"
 
@@ -1241,6 +1409,10 @@ EOF
     local initial_read
     initial_read=$(get_process_io_read "$upload_pid")
     local timed_out=0
+    local stall_reason=""
+    local last_bytes=0
+    local last_progress=$SECONDS
+    local last_sample=$SECONDS
 
     while kill -0 "$upload_pid" 2>/dev/null; do
         local now
@@ -1248,9 +1420,30 @@ EOF
         local elapsed=$((now - start_time))
         if [ "$elapsed" -ge "$timeout_seconds" ]; then
             timed_out=1
+            stall_reason="total"
             pkill -P "$upload_pid" 2>/dev/null || true
             kill -9 "$upload_pid" 2>/dev/null || true
             break
+        fi
+
+        # Stall guard: watch the socket byte counters instead of the clock.
+        # The uploader has no request timeout, so a dead connection blocks in
+        # write() forever. A slow-but-alive transfer keeps moving bytes and is
+        # left alone; only a connection that stops moving entirely is killed.
+        if [ $(( SECONDS - last_sample )) -ge 10 ]; then
+            last_sample=$SECONDS
+            local bytes_now
+            bytes_now="$(upload_socket_bytes "$upload_pid")"
+            if [ "$bytes_now" -gt "$last_bytes" ]; then
+                last_bytes=$bytes_now
+                last_progress=$SECONDS
+            elif [ $(( SECONDS - last_progress )) -ge "$stall_seconds" ]; then
+                timed_out=1
+                stall_reason="stall"
+                pkill -P "$upload_pid" 2>/dev/null || true
+                kill -9 "$upload_pid" 2>/dev/null || true
+                break
+            fi
         fi
 
         local ratio=0.0
@@ -1334,10 +1527,10 @@ EOF
     CURRENT_UPLOAD_TMP=""
 
     local mkey=""
-    mkey="$(echo "$output" | grep -o '"mediaKey": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
+    mkey="$(parse_upload_json "$output" "mediaKey" || true)"
     local err_msg=""
-    err_msg="$(echo "$output" | grep -o '"error": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
-    [ -z "$err_msg" ] && err_msg="$(echo "$output" | grep -o '"message": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
+    err_msg="$(parse_upload_json "$output" "error" || true)"
+    [ -z "$err_msg" ] && err_msg="$(parse_upload_json "$output" "message" || true)"
 
     local is_success=0
     if [ $exit_code -eq 0 ] && [ $timed_out -eq 0 ] && [ -z "$err_msg" ]; then
@@ -1385,12 +1578,22 @@ EOF
         save_upload "$fpath" "$mkey" "$fname" "$size_bytes"
     else
         if [ "$timed_out" -eq 1 ]; then
-            if [ -t 1 ]; then
-                printf "\r\033[2K  [%s] TIMED OUT after %ss: %s\n" "$fail_bar" "$duration" "$fname"
+            if [ "$stall_reason" = "stall" ]; then
+                if [ -t 1 ]; then
+                    printf "\r\033[2K  [%s] STALLED (%ss, no data for %ss): %s\n" \
+                        "$fail_bar" "$duration" "$stall_seconds" "$fname"
+                else
+                    echo "  [$fail_bar] STALLED after ${duration}s (no data for ${stall_seconds}s): $fname"
+                fi
+                write_log "STALL | No data for ${stall_seconds}s, upload killed: $fname" "ERROR"
             else
-                echo "  [$fail_bar] TIMED OUT after ${duration}s: $fname"
+                if [ -t 1 ]; then
+                    printf "\r\033[2K  [%s] TIMED OUT after %ss: %s\n" "$fail_bar" "$duration" "$fname"
+                else
+                    echo "  [$fail_bar] TIMED OUT after ${duration}s: $fname"
+                fi
+                write_log "TIMEOUT | Upload exceeded ${timeout_seconds}s threshold: $fname" "ERROR"
             fi
-            write_log "TIMEOUT | Upload exceeded ${timeout_seconds}s threshold: $fname" "ERROR"
         else
             if [ -t 1 ]; then
                 printf "\r\033[2K  [%s] FAILED in %ss: %s\n" "$fail_bar" "$duration" "$fname"
@@ -1409,17 +1612,72 @@ EOF
 )
         [ -z "$attempts" ] && attempts=0
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 3 ]; then
+        if [ "$attempts" -ge "$MAX_UPLOAD_ATTEMPTS" ]; then
             write_log "GAVE UP after $attempts upload attempts: $fname$err_suffix" "ERROR"
             remove_retry "$fpath"
         else
-            write_log "FAILED upload$err_suffix (attempt $attempts/3) - queued for retry: $fname" "WARN"
+            write_log "FAILED upload$err_suffix (attempt $attempts/$MAX_UPLOAD_ATTEMPTS) - queued for retry: $fname" "WARN"
             save_retry "$fpath" "$attempts"
         fi
     fi
 }
 
 # shellcheck disable=SC2120
+# ---------------------------------------------------------------------
+# PERIODIC MAINTENANCE (see docs section 12.1)
+#
+# Upstream ran the startup scan in full before entering the periodic loop, so
+# with several thousand files the retry queue stayed frozen for hours while
+# uploads appeared to make progress (they were driven by the file watcher).
+# These helpers let the startup scan yield after every batch of uploads.
+# ---------------------------------------------------------------------
+SWEEP_BASE=900          # nominal safety-sweep interval, seconds
+SWEEP_JITTER=420        # +/- random spread so the period is not identical everywhere
+LAST_SWEEP=0
+NEXT_SWEEP_AT=$SWEEP_BASE
+# Phase 1 的启动扫描本身就是一次全量清点，此时再跑一遍全量 sweep 等于
+# 把同样的哈希开销做两遍，会把扫描拖成小时级。扫描期间只冲重试队列。
+SKIP_SWEEP=0
+
+# next_sweep_interval picks a jittered interval around SWEEP_BASE.
+next_sweep_interval() {
+    local delta v
+    delta=$(( RANDOM % (2 * SWEEP_JITTER + 1) - SWEEP_JITTER ))
+    v=$(( SWEEP_BASE + delta ))
+    [ "$v" -lt 300 ] && v=300
+    echo "$v"
+}
+
+# sweep_missed_files <dir>...  catches files the watcher never saw.
+sweep_missed_files() {
+    local dir file fname size_bytes
+    for dir in "$@"; do
+        [ -d "$dir" ] || continue
+        while IFS= read -r -d '' file; do
+            is_media_file "$file" || continue
+            fname="$(basename "$file")"
+            size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
+            if ! is_uploaded "$file" "$fname" "$size_bytes"; then
+                write_log "Sweep caught missed file: $fname" "WARN"
+                invoke_upload "$file"
+            fi
+        done < <(find "$dir" -type f -print0 2>/dev/null)
+    done
+}
+
+# invoke_periodic_maintenance <dir>...  flushes a slice of the retry queue and
+# runs the safety sweep when it is due. Safe to call from inside a long loop.
+invoke_periodic_maintenance() {
+    local now
+    now=$(date +%s)
+    flush_retry_queue 10
+    if [ "$SKIP_SWEEP" != "1" ] && [ $((now - LAST_SWEEP)) -ge "$NEXT_SWEEP_AT" ]; then
+        LAST_SWEEP=$now
+        NEXT_SWEEP_AT=$(next_sweep_interval)
+        sweep_missed_files "$@"
+    fi
+}
+
 do_watch() {
     init_db
 
@@ -1545,9 +1803,35 @@ do_watch() {
     # Give users a moment to review the startup summary before backup begins.
     sleep 3
 
+    # Phase 0: previously failed files get priority over never-seen ones,
+    # and doing this first means the queue is not stuck behind the full scan.
+    LAST_SWEEP=$(date +%s)
+    NEXT_SWEEP_AT=$(next_sweep_interval)
+    local retry_now
+    retry_now=$(sqlite3 "$DB" "SELECT COUNT(*) FROM retry_queue WHERE attempts < $MAX_UPLOAD_ATTEMPTS;" 2>/dev/null || echo 0)
+    if [ "${retry_now:-0}" -gt 0 ]; then
+        echo -e "${CYAN}[Phase 0] Flushing ${retry_now} retry-queued file(s) first...${NC}"
+        local guard=0
+        while [ "$guard" -lt 200 ]; do
+            local before
+            before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM retry_queue WHERE attempts < $MAX_UPLOAD_ATTEMPTS;" 2>/dev/null || echo 0)
+            [ "${before:-0}" -eq 0 ] && break
+            flush_retry_queue 10
+            guard=$((guard + 1))
+            local after
+            after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM retry_queue WHERE attempts < $MAX_UPLOAD_ATTEMPTS;" 2>/dev/null || echo 0)
+            [ "${after:-0}" -ge "${before:-0}" ] && break
+        done
+    fi
+
     # Phase 1: Startup Scan
     echo -e "${CYAN}[Phase 1] Scanning for unrecorded files...${NC}"
     local file_count=0
+    # 按时间让出，而不是按「每 N 个未上传文件」。原先只在传完 20 个新文件
+    # 后才触发一次维护，扫描阶段若一直在处理已上传文件（is_uploaded 逐个
+    # 哈希，很慢），重试队列里的文件会一直排不上队。
+    local last_maint=$SECONDS
+    SKIP_SWEEP=1
     while IFS= read -r -d '' file; do
         if is_media_file "$file"; then
             local fname
@@ -1559,9 +1843,16 @@ do_watch() {
                 invoke_upload "$file"
             fi
         fi
+        # SECONDS 是 bash 内建变量，取值不花钱；每轮都判断，保证哪怕一个
+        # 文件都没传，也会按时间冲刷重试队列。
+        if [ $(( SECONDS - last_maint )) -ge 30 ]; then
+            last_maint=$SECONDS
+            invoke_periodic_maintenance "${watch_dirs[@]+"${watch_dirs[@]}"}"
+        fi
     done < <(find "${watch_dirs[@]+"${watch_dirs[@]}"}" -type f -print0 2>/dev/null)
+    SKIP_SWEEP=0
 
-    # Flush any pending files from retry queue
+    # Flush anything still pending once the scan is done
     flush_retry_queue
 
     if [ "$file_count" -eq 0 ]; then
@@ -1618,32 +1909,12 @@ do_watch() {
     }
     trap cleanup SIGINT SIGTERM EXIT
 
-    # Phase 2: periodic retry queue processor (every 30s) and safety sweep (every 15m / 900s)
-    local last_sweep=0
+    # Phase 2: retry queue every 30s, safety sweep on a jittered interval.
+    # The sweep period is randomised around SWEEP_BASE so the request pattern
+    # is not identical on every installation that runs for a long time.
     while kill -0 "$watcher_pid" 2>/dev/null; do
         sleep 30
-        local now
-        now=$(date +%s)
-
-        # Flush retry queue every 30s
-        flush_retry_queue
-
-        # Safety sweep for missed files every 900s (15 minutes)
-        if [ $((now - last_sweep)) -ge 900 ]; then
-            last_sweep=$now
-            while IFS= read -r -d '' file; do
-                if is_media_file "$file"; then
-                    local fname
-                    fname="$(basename "$file")"
-                    local size_bytes
-                    size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
-                    if ! is_uploaded "$file" "$fname" "$size_bytes"; then
-                        write_log "Sweep caught missed file: $fname" "WARN"
-                        invoke_upload "$file"
-                    fi
-                fi
-            done < <(find "${watch_dirs[@]+"${watch_dirs[@]}"}" -type f -print0 2>/dev/null)
-        fi
+        invoke_periodic_maintenance "${watch_dirs[@]+"${watch_dirs[@]}"}"
     done
 }
 

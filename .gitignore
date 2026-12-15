@@ -28,3 +28,7 @@ $RECYCLE.BIN/
 
 # IDE Settings
 .vscode/
+
+# Manual sync artifacts
+sync_failures.txt
+__pycache__/
