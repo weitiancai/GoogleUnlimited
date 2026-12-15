@@ -1,8 +1,8 @@
 # auto_upload：给一个目录路径 → 登记 → 切分 → 拍平移入监控目录 → 自动上传
 
-> **v2.1 · 2026-12-15 实跑校准版**
+> **v2.2 · 2026-12-15 实跑校准版**
 > 本版按一次真实全量跑批（47.33 GB / 8 个 mp4 / 100 个片段）逐条校准，把踩到的坑固化成了可执行的检查项。
-> 相对 v1 的改动见文末 **§12 修订记录**。
+> **macOS 实跑差异与本批踩到的坑见 §12；相对 v1 的改动见文末 §13 修订记录。**
 
 用户只需提供**一个文件夹路径**。其余按本文档顺序执行，三步一条线，不要跳步。
 
@@ -492,9 +492,145 @@ print("本批次已上传完成: %d" % n)
 
 估算公式：`上传时长(小时) ≈ 总量(MB) / 3 / 3600`。上传是 watcher 单线程串行，批量越大总时长线性增长。
 
+**macOS 实测要按更保守的值估**：同一代理链路下，2026-12-15 那批稳态只有 **~1.4 ~ 1.8 MB/s**（单段在 312 KB/s ~ 1.1 MB/s 之间大幅波动，慢连接占比高）。32 GB 批次实际跑了 5.5 ~ 10 小时。**用 3.0 MB/s 估算会乐观一倍**。实时速率用 `./batch-status.sh <批次名>` 看，详见 §12.6 / §12.9。
+
 ---
 
-## 12. 修订记录
+## 12. macOS（Darwin）适配说明
+
+本节全部来自 2026-12-15 在 macOS 26.7.3 / arm64 上实跑「32.21 GB / 5 个 mp4 / 69 片段」这一批的记录。正文各节写的是 Windows 版的路径与命令，这里只列**两边不一样**的地方和这一批实际踩到的坑。
+
+### 12.1 命令与工具差异速查
+
+| 事项 | Windows | macOS |
+|---|---|---|
+| 文件监听 | `inotifywait` | `fswatch`（brew install fswatch） |
+| 给命令设超时 | `Start-Sleep` / `Wait-Process` | **没有 `timeout` 命令** |
+| 取文件大小 | `stat -c%s` | **`stat -f%z`**（BSD 语法） |
+| 进程锁 | 无需 | **没有 `flock`**，要互斥用 `mkdir` 原子锁 |
+| 路径分隔 / 裁剪 | `\` / `rstrip('\')` | `/` / **`rstrip('/\\')`** |
+| 给脚本喂路径的 BOM 陷阱 | 有（§4.1） | **没有**，bash 管道用 `printf` 即可 |
+| 上传代理 | 系统代理 | **必须走 `http://127.0.0.1:7897`** |
+
+### 12.2 坑 1：Phase 2 与 sweep 会把同一个文件上传两次
+
+**现象**：片段搬进监控目录后，`ps` 里出现**两个** gotohp 进程，传的是同一个文件。
+
+**根因**：`invoke_upload` 有两个彼此独立的入口——
+
+- Phase 2 的 fswatch 事件分支（文件一搬进来就触发）
+- 每 30 秒一次的周期性 sweep 分支（扫目录，把 `is_uploaded == false` 的补上）
+
+`is_uploaded()` 只知道**已经传完**的文件。正在传的文件在 `uploads` 表里还没有记录，于是 sweep 分支会把它当成漏网文件再传一遍。后果：**同一份内容进相册两次**，代理带宽被两个进程平分。
+
+**处置**：`google-unlimited.sh` 已加 in-flight 去重（`upload_in_flight()`），比对在跑的 gotohp 进程命令行里是否含该路径，命中就记一条 `Upload already in flight, skipping duplicate` 并跳过。改完**必须重启 watcher**才生效（§3.3）。
+
+验证——同一时刻只应有一个上传进程：
+
+```bash
+pgrep -f "gotohp-cli-custom upload" | wc -l     # 期望 1
+```
+
+### 12.3 坑 2：`--keep-source` 与 §5.4 台账脚本冲突
+
+**现象**：按 §5.4 原样写台账，验收时永远报「缺失 5 个」。
+
+**根因**：§5.4 的脚本收录目录下**所有**视频文件。用 `--keep-source` 时原件还在原地，5 个原件也被写进了台账；等片段搬走、原件仍留在源目录，核对脚本对照的是**目标目录**，于是这 5 个原件永远显示缺失。
+
+**处置**：台账只收**片段**，用 §5.3 同一个分段正则过滤：
+
+```python
+seg = re.compile(r"[（(]\d+[）)]$")
+...
+if not seg.search(os.path.splitext(n)[0]):
+    continue          # 跳过原件，只收片段
+```
+
+这样「台账数 = 片段数 = 目标目录现存数」才成立。
+
+### 12.4 坑 3：§5.3 核对脚本要在**目标目录**跑
+
+`--keep-source` + 拍平搬运之后，源目录里已经没有片段了（全部搬走），只剩原件。在源目录跑 §5.3 必然得到「片段: 0 | 未切/残留原件: 5」——**这不是失败，是正常**。片段数要在目标批次目录上跑，残留原件数才在源目录上跑。
+
+### 12.5 坑 4：launchd 把日志吞了，「没日志」不等于「没在跑」
+
+`~/Library/LaunchAgents/com.googleunlimited.watcher.plist` 里 stdout/stderr 指向 `/dev/null`，所以日志长时间不动是**假象**。判活要看进程和字节，不是看日志时间戳：
+
+```bash
+ps -eo pid,etime,command | grep "google-unlimited.sh watch" | grep -v grep
+launchctl list | grep com.googleunlimited
+```
+
+上传是否在推进，看 SQLite `logs` 表的 SUCCESS 行（§6.3 判据 3），或看 socket 字节（§12.6）。
+
+### 12.6 怎么测实时速率
+
+macOS 没有 `ss`，用 `netstat -anv -p tcp` 第 8 列的累计字节：
+
+```bash
+GP=$(pgrep -f "gotohp-cli-custom upload" | head -1)
+netstat -anv -p tcp | grep -E "gotohp[^ ]*:$GP"     # 第 8 列 = 累计字节
+```
+
+间隔 20–30 秒采两次相减就是速率。项目里已有现成脚本，直接给四要素：
+
+```bash
+./batch-status.sh <批次名>
+# 剩余文件数 / 剩余容量 / 当前实时速率 / 预计还要多久
+```
+
+**ETA 要给区间，不要只给一个均值。** 代理链路上快慢连接差异极大（本批实测：快连接 28/40 个，均 307 秒 / 1.55 MB/s；慢连接 12/40 个，均 1238 秒 / 0.39 MB/s），按整体均值单点估算两头都可能不准。建议同时给三个口径：
+
+```bash
+sqlite3 gphotos.db "SELECT message FROM logs WHERE level='OK' \
+  AND message LIKE 'SUCCESS | %' AND message LIKE '%MB in %s%' ORDER BY id DESC LIMIT 40;"
+```
+
+按快连接估 ≈ 4.9 小时 / 按整体均值 ≈ 9.4 小时 / 全是慢连接 ≈ 19.7 小时（以剩余 26.84 GB 为例）。
+
+> ⚠️ SQLite 的 `LIKE` 模式末尾没有 `%` 时，要求整串以该字符结尾：`'%MB in %s'` 匹配不到 `... MB in 235s (2.0 MB/s))`，必须写 `'%MB in %s%'`。
+
+### 12.7 坑 5：每次重启 watcher 要先等 ~10 分钟才开传
+
+Phase 1 是全量扫描 11,000+ 个文件并逐个判定。判定函数 `is_media_file` 每个文件 fork 3 次进程（`echo` | `tr` | `grep`），`escape_sqlite_literal` 再 fork 一次 `sed` → 每个文件约 6~7 次进程创建，11,395 个文件 ≈ 10 分钟。
+
+**这是正常现象，不是卡死**。判断依据：能看到 `find /Users/weimeng/PhotosUpload ... -type f` 进程在跑，就说明还在扫描。
+
+提速办法是把 `is_media_file` 改成纯 bash 参数展开（零 fork），扫描可压到 ~2 分钟；本版未改，因为属于提速改造，需要另行确认。
+
+### 12.8 其他环境差异
+
+- **代理**：上传必须走 `GU_PROXY`（默认 `http://127.0.0.1:7897`，Clash Verge mixed-port）。`gu.sh` 会导出 `HTTP_PROXY`/`HTTPS_PROXY`，手工跑脚本时记得自己 export。
+- **`watch_dirs.txt` 里的 `$HOME`**：脚本内部会展开，但用 `os.path.expanduser` 读的时候同样要展开。
+- **路径裁剪**：§6.2 的移动脚本 Windows 版写的是 `src.rstrip('\\')`，macOS 要写 `rstrip('/\\')`。
+- **喂路径给 collect.py**：bash 下用 `printf '%s\n' "<SRC>" | PYTHONUTF8=1 python3 collect.py`。bash 管道没有 BOM，§4.1 那个坑在 macOS 上不存在。
+- **磁盘余量**：`--keep-source` 时峰值 = 片段总量 + 原件总量（两者并存）。本批实测 32.21 GB 源 → 64 GB 峰值，需要 ≥ 80 GB 可用。
+
+### 12.9 本批实测数据（macOS 参考值）
+
+| 环节 | 实测 |
+|---|---|
+| 切分 | 32.21 GB / 5 个 mp4 → 69 段，耗时 **40 秒**，各文件总时长偏差 ≤0.01% |
+| 单段上传 | 312 KB/s ~ 1.1 MB/s（慢连接占比高，与代理节点质量相关） |
+| 稳态速率 | ~1.4 ~ 1.8 MB/s |
+| 剩余时长估算 | 31.92 GB ÷ ~1.6 MB/s ≈ **5.5 ~ 10 小时** |
+
+---
+
+## 13. 修订记录
+
+### v2.2 · 2026-12-15 晚（macOS 实跑 + 重复上传修复）
+
+在 macOS 上实跑 32.21 GB / 5 个 mp4 / 69 片段这一批，把 macOS 特有的坑集中写进 **§12**，并修掉一个会直接毁掉本批的并发 bug。
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | 片段搬进监控目录后，**两个 gotohp 进程同时传同一个文件** → 相册出现重复项、带宽被平分 | 定位到 `invoke_upload` 的 fswatch 事件分支与周期性 sweep 分支是两个独立入口，而 `is_uploaded` 只认已传完的文件。新增 `upload_in_flight()` 去重 + 重启 watcher 生效。§12.2 |
+| 2 | 按 §5.4 写台账，验收永远报「缺失 5 个」 | `--keep-source` 的原件被台账脚本一并收录。台账改为只收片段（复用 §5.3 的分段正则）。§12.3 |
+| 3 | 在源目录跑 §5.3 得到「片段 0 / 残留 5」，误判切分失败 | 拍平搬运后源目录本就只剩原件；片段数改在目标批次目录核对。§12.4 |
+| 4 | `gu.sh logs` 长时间空白，误以为 watcher 卡死 | launchd plist 把 stdout/stderr 指向 `/dev/null`，日志空白是假象；判活改看进程与字节。§12.5 |
+| 5 | macOS 上没有 `ss`/`timeout`/`flock`，`stat -c%s` 也不支持 | §12.1 差异速查表 + §12.6 用 `netstat` 第 8 列测速率；新增 `batch-status.sh` 输出四要素 |
+| 6 | 每次重启 watcher 要等 ~10 分钟才开传 | 定位到 `is_media_file` 每文件 fork 6~7 次进程。记为可优化项（本版未改，属提速改造）。§12.7 |
 
 ### v2.1 · 2026-12-15 晚（片段丢失复盘）
 
