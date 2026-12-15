@@ -1,0 +1,2542 @@
+diff --git a/core/api.go b/core/api.go
+index ec79318..d250227 100644
+--- a/core/api.go
++++ b/core/api.go
+@@ -97,11 +97,11 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
+ 	}
+ 
+ 	api := &Api{
+-		androidAPIVersion: 28,
+-		model:             "Pixel XL",
+-		make:              "Google",
+-		clientVersionCode: 49029607,
+-		language:          params.Get("lang"),
++		androidAPIVersion: IdentityAndroidAPI(),
++		model:             IdentityModel(),
++		make:              IdentityMake(),
++		clientVersionCode: IdentityClientVersionCode(),
++		language:          IdentityLanguage(params.Get("lang")),
+ 		authData:          strings.TrimSpace(credentials),
+ 		client:            client,
+ 		authResponseCache: map[string]string{
+@@ -110,12 +110,7 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
+ 		},
+ 	}
+ 
+-	api.userAgent = fmt.Sprintf(
+-		"com.google.android.apps.photos/%d (Linux; U; Android 9; %s; %s; Build/PQ2A.190205.001; Cronet/127.0.6510.5) (gzip)",
+-		api.clientVersionCode,
+-		api.language,
+-		api.model,
+-	)
++	api.userAgent = AppUserAgent(api.language)
+ 
+ 	return api, nil
+ }
+@@ -174,7 +169,7 @@ func (a *Api) getAuthToken() (map[string]string, error) {
+ 		"Connection":      "Keep-Alive",
+ 		"Content-Type":    "application/x-www-form-urlencoded",
+ 		"device":          authRequestData.Get("androidId"),
+-		"User-Agent":      "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip",
++		"User-Agent":      IdentityAuthUserAgent(),
+ 	}
+ 
+ 	req, err := http.NewRequest(
+@@ -393,7 +388,22 @@ func (a *Api) UploadFile(ctx context.Context, filePath string, uploadToken strin
+ 	return a.UploadFileWithProgress(ctx, filePath, uploadToken, nil)
+ }
+ 
++// UploadFileWithProgress stores the file on the server.
++//
++// Large files are stored in slices, so an interrupted upload continues from
++// the offset the server reports instead of sending the file again from the
++// first byte.
+ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, uploadToken string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
++	return a.UploadFileResumable(ctx, filePath, uploadToken, "", onProgress)
++}
++
++// UploadFileResumable stores the file on the server and continues an upload
++// session that was interrupted earlier.
++//
++// shaHashB64 is the base64 SHA-1 of the file. It is used to open a fresh
++// upload session when the session is gone or when the server does not store
++// slices. It may be empty, in which case no new session can be opened.
++func (a *Api) UploadFileResumable(ctx context.Context, filePath string, uploadToken string, shaHashB64 string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
+ 	// Get file size first (needed for progress tracking)
+ 	fileInfo, err := os.Stat(filePath)
+ 	if err != nil {
+@@ -401,7 +411,46 @@ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, uploa
+ 	}
+ 	fileSize := fileInfo.Size()
+ 
+-	uploadURL := "https://photos.googleapis.com/data/upload/uploadmedia/interactive?upload_id=" + uploadToken
++	if fileSize < MinResumableFileSize {
++		return a.uploadFilePlain(ctx, filePath, uploadToken, fileSize, onProgress)
++	}
++
++	token, _, err := a.uploadFileResumable(ctx, filePath, uploadToken, fileSize, onProgress)
++	if err == nil {
++		return token, nil
++	}
++	if !errors.Is(err, errResumableUnsupported) && !errors.Is(err, errUploadSessionGone) {
++		return ScottyFinalizeToken{}, err
++	}
++	if shaHashB64 == "" {
++		return ScottyFinalizeToken{}, err
++	}
++
++	// Either the server does not store slices or the session is gone. Both
++	// need a new session.
++	fresh, tokenErr := a.GetUploadToken(shaHashB64, fileSize)
++	if tokenErr != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to open a new upload session: %w", tokenErr)
++	}
++	if errors.Is(err, errResumableUnsupported) {
++		// The server does not support slices: send the file in one request.
++		return a.uploadFilePlain(ctx, filePath, fresh, fileSize, onProgress)
++	}
++	// The session was gone. The new one starts empty.
++	token, _, err = a.uploadFileResumable(ctx, filePath, fresh, fileSize, onProgress)
++	if err != nil {
++		if errors.Is(err, errResumableUnsupported) {
++			return a.uploadFilePlain(ctx, filePath, fresh, fileSize, onProgress)
++		}
++		return ScottyFinalizeToken{}, err
++	}
++	return token, nil
++}
++
++// uploadFilePlain stores the file in a single request. A failed request is
++// retried from the first byte.
++func (a *Api) uploadFilePlain(ctx context.Context, filePath string, uploadToken string, fileSize int64, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
++	uploadURL := uploadMediaURL(uploadToken)
+ 	retryConfig := DefaultRetryConfig()
+ 
+ 	var lastErr error
+@@ -520,11 +569,11 @@ func (a *Api) CommitUpload(
+ 	var qualityVal int64 = 3
+ 	if a.saver {
+ 		qualityVal = 1
+-		a.model = "Pixel 2"
++		a.model = IdentitySaverModel()
+ 	}
+ 
+ 	if a.useQuota {
+-		a.model = "Pixel 8"
++		a.model = IdentityQuotaModel()
+ 	}
+ 
+ 	unknownInt := int64(46000000)
+@@ -607,14 +656,15 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
+ 		return "", true, fmt.Errorf("failed to get bearer token: %w", err)
+ 	}
+ 
++	extA, extB := IdentityClientExt()
+ 	headers := map[string]string{
+ 		"accept-Encoding":          "gzip",
+ 		"accept-Language":          a.language,
+ 		"content-Type":             "application/x-protobuf",
+ 		"user-Agent":               a.userAgent,
+ 		"authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": extA,
++		"x-goog-ext-174067345-bin": extB,
+ 	}
+ 
+ 	endpoint := a.commitEndpoint
+@@ -711,14 +761,15 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error)
+ 	}
+ 
+ 	// Prepare headers
++	extA, extB := IdentityClientExt()
+ 	headers := map[string]string{
+ 		"Accept-Encoding":          "gzip",
+ 		"Accept-Language":          a.language,
+ 		"Content-Type":             "application/x-protobuf",
+ 		"User-Agent":               a.userAgent,
+ 		"Authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": extA,
++		"x-goog-ext-174067345-bin": extB,
+ 	}
+ 
+ 	// Create the request
+@@ -801,14 +852,15 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
+ 	}
+ 
+ 	// Prepare headers
++	extA, extB := IdentityClientExt()
+ 	headers := map[string]string{
+ 		"Accept-Encoding":          "gzip",
+ 		"Accept-Language":          a.language,
+ 		"Content-Type":             "application/x-protobuf",
+ 		"User-Agent":               a.userAgent,
+ 		"Authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": extA,
++		"x-goog-ext-174067345-bin": extB,
+ 	}
+ 
+ 	// Create the request
+diff --git a/core/configmanager.go b/core/configmanager.go
+index 35431a0..89a2c03 100644
+--- a/core/configmanager.go
++++ b/core/configmanager.go
+@@ -719,9 +719,23 @@ func LoadConfig(path string) error {
+ 	configMu.Lock()
+ 	defer configMu.Unlock()
+ 	ConfigPath = path
++	// A stored identity profile sits next to the config and defines the
++	// device identity this installation presents. Environment variables still
++	// take precedence over the stored profile.
++	applyStoredProfile(path)
+ 	return loadConfigLocked()
+ }
+ 
++// applyStoredProfile loads identity.profile from the config directory and
++// applies it to the process defaults. A missing profile is not an error.
++func applyStoredProfile(configPath string) {
++	p, err := LoadProfile(configPath)
++	if err != nil {
++		return
++	}
++	p.ApplyToDefaults()
++}
++
+ func loadConfigLocked() error {
+ 	if ConfigPath == "" {
+ 		determineConfigPath()
+diff --git a/core/create_media_items.go b/core/create_media_items.go
+index 964f9cd..70b1564 100644
+--- a/core/create_media_items.go
++++ b/core/create_media_items.go
+@@ -58,11 +58,11 @@ func buildLivePhotoCommitPolicy(api *Api) LivePhotoCommitPolicy {
+ 	model := api.model
+ 	if api.saver {
+ 		storagePolicy = 1
+-		model = "Pixel 2"
++		model = IdentitySaverModel()
+ 	}
+ 	// Use Quota selects the current quota-counting device regardless of quality.
+ 	if api.useQuota {
+-		model = "Pixel 8"
++		model = IdentityQuotaModel()
+ 	}
+ 	return LivePhotoCommitPolicy{
+ 		StoragePolicy: storagePolicy,
+diff --git a/core/httpclient.go b/core/httpclient.go
+index 821dc0c..9dbb94d 100644
+--- a/core/httpclient.go
++++ b/core/httpclient.go
+@@ -11,8 +11,15 @@ import (
+ 	"time"
+ )
+ 
++// NewHTTPClientWithProxy creates the HTTP client used for every Google
++// request.
++//
++// When TLS fingerprint emulation is enabled the transport's own proxy
++// handling is disabled and the proxy tunnel is established manually inside
++// the custom TLS dialer. The standard library performs CONNECT and then its
++// own TLS handshake whenever a proxy is configured, which would bypass the
++// emulated ClientHello entirely.
+ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
+-	// Create the base transport with default values
+ 	transport := http.DefaultTransport.(*http.Transport).Clone()
+ 	transport.TLSClientConfig.InsecureSkipVerify = false
+ 
+@@ -22,16 +29,26 @@ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
+ 	transport.MaxConnsPerHost = 10
+ 	transport.IdleConnTimeout = 90 * time.Second
+ 
+-	// Configure proxy if provided
+-	if proxyURLStr != "" {
+-		proxyURL, err := url.Parse(proxyURLStr)
+-		if err != nil {
+-			return nil, err
+-		}
++	// Resolve the effective proxy: an explicit setting wins, otherwise the
++	// standard environment variables are used.
++	proxyURL, err := resolveProxy(proxyURLStr)
++	if err != nil {
++		return nil, err
++	}
++
++	if proxyURLStr != "" && proxyURL != nil {
+ 		transport.Proxy = http.ProxyURL(proxyURL)
+ 		transport.TLSClientConfig.InsecureSkipVerify = true
+ 	}
+ 
++	// Emulate a browser TLS fingerprint so the transport is not trivially
++	// grouped with every other installation of this client.
++	if tlsFingerprintEnabled() {
++		// The dialer establishes the proxy tunnel itself.
++		transport.Proxy = nil
++		applyTLSFingerprint(transport, proxyURL, 30*time.Second)
++	}
++
+ 	client := &http.Client{
+ 		Transport: transport,
+ 		Timeout:   0, // No timeout for large uploads - context handles cancellation
+@@ -40,14 +57,38 @@ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
+ 	return client, nil
+ }
+ 
+-// RetryConfig holds configuration for retry behavior
++// resolveProxy returns the proxy URL to use, or nil when none applies.
++func resolveProxy(proxyURLStr string) (*url.URL, error) {
++	raw := strings.TrimSpace(proxyURLStr)
++	if raw == "" {
++		raw = proxyFromEnvironmentRaw()
++	}
++	if raw == "" {
++		return nil, nil
++	}
++	if !strings.Contains(raw, "://") {
++		raw = "http://" + raw
++	}
++	u, err := url.Parse(raw)
++	if err != nil {
++		return nil, fmt.Errorf("failed to parse proxy URL: %w", err)
++	}
++	switch strings.ToLower(u.Scheme) {
++	case "http", "https", "socks5", "socks5h":
++		return u, nil
++	default:
++		return nil, fmt.Errorf("unsupported proxy scheme: %s", u.Scheme)
++	}
++}
++
++// RetryConfig holds configuration for retry behavior.
+ type RetryConfig struct {
+ 	MaxRetries   int
+ 	InitialDelay time.Duration
+ 	MaxDelay     time.Duration
+ }
+ 
+-// DefaultRetryConfig returns sensible defaults for retries
++// DefaultRetryConfig returns sensible defaults for retries.
+ func DefaultRetryConfig() RetryConfig {
+ 	return RetryConfig{
+ 		MaxRetries:   3,
+@@ -56,7 +97,7 @@ func DefaultRetryConfig() RetryConfig {
+ 	}
+ }
+ 
+-// ShouldRetry determines if an HTTP response warrants a retry
++// ShouldRetry determines if an HTTP response warrants a retry.
+ func ShouldRetry(resp *http.Response, err error) bool {
+ 	if err != nil {
+ 		return true // Network errors should be retried
+@@ -68,7 +109,7 @@ func ShouldRetry(resp *http.Response, err error) bool {
+ 	return resp.StatusCode >= 500 || resp.StatusCode == 429
+ }
+ 
+-// CalculateBackoff returns the delay for a given attempt (exponential backoff with jitter)
++// CalculateBackoff returns the delay for a given attempt (exponential backoff with jitter).
+ func CalculateBackoff(attempt int, config RetryConfig) time.Duration {
+ 	delay := config.InitialDelay * time.Duration(1<<uint(attempt))
+ 	if delay > config.MaxDelay {
+@@ -79,7 +120,7 @@ func CalculateBackoff(attempt int, config RetryConfig) time.Duration {
+ 	return delay + jitter
+ }
+ 
+-// CheckResponse validates an HTTP response and returns an error if not successful (2xx)
++// CheckResponse validates an HTTP response and returns an error if not successful (2xx).
+ func CheckResponse(resp *http.Response) error {
+ 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+ 		return nil
+diff --git a/core/identity.go b/core/identity.go
+new file mode 100644
+index 0000000..73c0f13
+--- /dev/null
++++ b/core/identity.go
+@@ -0,0 +1,154 @@
++package core
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++)
++
++// Device identity presented to Google Photos.
++//
++// Upstream hard-codes a single Pixel profile, so every installation of the
++// client looks byte-identical on the wire (User-Agent, protobuf device fields,
++// build fingerprint). The values below are collected in one place so that a
++// build, or a single run, can present a coherent and unique client profile.
++//
++// Build-time overrides (go build -ldflags):
++//
++//	go build -tags cli -ldflags "-X app/core.DefaultDeviceModel=Pixel" -o gotohp-cli.exe .
++//
++// Runtime overrides (environment variables):
++//
++//	GOTOHP_DEVICE_MODEL      device model, e.g. "Pixel" or "Pixel XL"
++//	GOTOHP_DEVICE_MAKE       device manufacturer
++//	GOTOHP_ANDROID_VERSION   human readable Android version in the UA
++//	GOTOHP_ANDROID_API       numeric SDK level in the protobuf
++//	GOTOHP_BUILD             build fingerprint in the UA
++//	GOTOHP_CLIENT_VERSION    Google Photos client version code
++//	GOTOHP_CRONET_VERSION    Cronet build in the UA
++//	GOTOHP_AUTH_UA           User-Agent used for the GoogleAuth token exchange
++//	GOTOHP_LANG              Accept-Language override
++var (
++	// DefaultDeviceModel is the device model reported to Google Photos.
++	// First generation Pixel and Pixel XL keep the permanent "unlimited
++	// original quality" backup entitlement; other models do not.
++	DefaultDeviceModel = "Pixel XL"
++	// DefaultDeviceMake is the device manufacturer reported to Google.
++	DefaultDeviceMake = "Google"
++	// DefaultDeviceAndroidVer is the Android version shown in the app UA.
++	DefaultDeviceAndroidVer = "Android 9"
++	// DefaultDeviceAndroidAPI is the SDK level reported in the protobuf.
++	DefaultDeviceAndroidAPI = "28"
++	// DefaultDeviceBuild is the build fingerprint shown in the app UA.
++	DefaultDeviceBuild = "PQ2A.190205.001"
++	// DefaultClientVersionCode is the Google Photos client version code.
++	DefaultClientVersionCode = "49029607"
++	// DefaultCronetVersion is the Cronet build shown in the app UA.
++	DefaultCronetVersion = "127.0.6510.5"
++	// DefaultGoogleAuthUserAgent is the UA used for the GoogleAuth exchange.
++	DefaultGoogleAuthUserAgent = "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip"
++	// DefaultLanguage overrides the credential language when not empty.
++	DefaultLanguage = ""
++	// DefaultSaverModel is the model reported when uploading in storage saver
++	// quality. Storage saver uploads always count against the account quota.
++	DefaultSaverModel = "Pixel 2"
++	// DefaultQuotaModel is the model reported when the upload must count
++	// against the account quota.
++	DefaultQuotaModel = "Pixel 8"
++	// DefaultClientExt173412678 and DefaultClientExt174067345 are the opaque
++	// client capability blobs sent with commit requests. They are protocol
++	// semantics rather than fingerprint material, so they keep their upstream
++	// values unless deliberately overridden.
++	DefaultClientExt173412678 = "CgcIAhClARgC"
++	DefaultClientExt174067345 = "CgIIAg=="
++)
++
++// IdentitySaverModel returns the model reported for storage saver uploads.
++func IdentitySaverModel() string {
++	return envOr("GOTOHP_SAVER_MODEL", DefaultSaverModel)
++}
++
++// IdentityQuotaModel returns the model reported for quota counting uploads.
++func IdentityQuotaModel() string {
++	return envOr("GOTOHP_QUOTA_MODEL", DefaultQuotaModel)
++}
++
++// IdentityClientExt returns the opaque client capability blobs sent with
++// commit requests.
++func IdentityClientExt() (string, string) {
++	return envOr("GOTOHP_EXT_173412678", DefaultClientExt173412678),
++		envOr("GOTOHP_EXT_174067345", DefaultClientExt174067345)
++}
++
++func envOr(key, fallback string) string {
++	if v := os.Getenv(key); v != "" {
++		return v
++	}
++	return fallback
++}
++
++// IdentityModel returns the device model reported to Google Photos.
++func IdentityModel() string { return envOr("GOTOHP_DEVICE_MODEL", DefaultDeviceModel) }
++
++// IdentityMake returns the reported device manufacturer.
++func IdentityMake() string { return envOr("GOTOHP_DEVICE_MAKE", DefaultDeviceMake) }
++
++// IdentityAndroidVer returns the Android version shown in the app User-Agent.
++func IdentityAndroidVer() string {
++	return envOr("GOTOHP_ANDROID_VERSION", DefaultDeviceAndroidVer)
++}
++
++// IdentityAndroidAPI returns the SDK level reported in the protobuf payload.
++func IdentityAndroidAPI() int64 {
++	n, err := strconv.ParseInt(envOr("GOTOHP_ANDROID_API", DefaultDeviceAndroidAPI), 10, 64)
++	if err != nil || n <= 0 {
++		n = 28
++	}
++	return n
++}
++
++// IdentityBuild returns the build fingerprint shown in the app User-Agent.
++func IdentityBuild() string { return envOr("GOTOHP_BUILD", DefaultDeviceBuild) }
++
++// IdentityClientVersionCode returns the Google Photos client version code.
++func IdentityClientVersionCode() int64 {
++	n, err := strconv.ParseInt(envOr("GOTOHP_CLIENT_VERSION", DefaultClientVersionCode), 10, 64)
++	if err != nil || n <= 0 {
++		n = 49029607
++	}
++	return n
++}
++
++// IdentityCronetVersion returns the Cronet build shown in the app User-Agent.
++func IdentityCronetVersion() string {
++	return envOr("GOTOHP_CRONET_VERSION", DefaultCronetVersion)
++}
++
++// IdentityAuthUserAgent returns the User-Agent used for the GoogleAuth exchange.
++func IdentityAuthUserAgent() string {
++	return envOr("GOTOHP_AUTH_UA", DefaultGoogleAuthUserAgent)
++}
++
++// IdentityLanguage resolves the Accept-Language sent with every request.
++func IdentityLanguage(credential string) string {
++	if v := os.Getenv("GOTOHP_LANG"); v != "" {
++		return v
++	}
++	if DefaultLanguage != "" {
++		return DefaultLanguage
++	}
++	return credential
++}
++
++// AppUserAgent renders the Google Photos app User-Agent for the active identity.
++func AppUserAgent(language string) string {
++	return fmt.Sprintf(
++		"com.google.android.apps.photos/%d (Linux; U; %s; %s; %s; Build/%s; Cronet/%s) (gzip)",
++		IdentityClientVersionCode(),
++		IdentityAndroidVer(),
++		language,
++		IdentityModel(),
++		IdentityBuild(),
++		IdentityCronetVersion(),
++	)
++}
+diff --git a/core/identity_profile.go b/core/identity_profile.go
+new file mode 100644
+index 0000000..95a2248
+--- /dev/null
++++ b/core/identity_profile.go
+@@ -0,0 +1,225 @@
++package core
++
++import (
++	"fmt"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++// Real Pixel / Pixel XL build fingerprints, so the reported identity stays
++// internally consistent (model, Android version and build must agree).
++// Both Pixel (sailfish) and Pixel XL (marlin) are first generation devices
++// with the permanent original-quality backup entitlement.
++var pixelBuilds = []struct {
++	Model         string
++	AndroidVer    string
++	AndroidAPI    string
++	Build         string
++	CronetVersion string
++}{
++	// Pixel XL (marlin) - Android 9 / 10 / 11
++	{"Pixel XL", "Android 9", "28", "PQ2A.190205.001", "68.0.3440.91"},
++	{"Pixel XL", "Android 9", "28", "PQ3A.190801.002", "70.0.3538.110"},
++	{"Pixel XL", "Android 10", "29", "QQ3A.200805.001", "76.0.3809.132"},
++	{"Pixel XL", "Android 10", "29", "QQ3A.200805.001", "80.0.3987.132"},
++	{"Pixel XL", "Android 11", "30", "RQ3A.211005.007", "85.0.4183.127"},
++	{"Pixel XL", "Android 11", "30", "RQ2A.210505.003", "87.0.4280.141"},
++	// Pixel (sailfish) - Android 9 / 10 / 11
++	{"Pixel", "Android 9", "28", "PQ2A.190205.001", "68.0.3440.91"},
++	{"Pixel", "Android 9", "28", "PQ3A.190801.002", "72.0.3626.121"},
++	{"Pixel", "Android 10", "29", "QQ3A.200805.001", "78.0.3904.108"},
++	{"Pixel", "Android 10", "29", "QQ3A.200805.001", "83.0.4103.116"},
++	{"Pixel", "Android 11", "30", "RQ3A.211005.007", "88.0.4324.150"},
++}
++
++// Realistic Google Photos client version codes. The upstream default is
++// 49029607; alternatives stay in a believable range.
++var clientVersionCodes = []int64{
++	48995415, 49010401, 49029607, 49038112, 49043514,
++	49100411, 49133800, 49175518, 49220104, 49266983,
++}
++
++// Accepted-Language values that match a real device locale.
++var languageProfiles = []string{
++	"zh-CN", "zh-TW", "zh-HK", "en-US", "en-GB", "ja-JP", "ko-KR", "de-DE", "fr-FR", "es-ES",
++}
++
++// TLS fingerprint profiles that can be emulated.
++var tlsFingerprintProfiles = []string{
++	"chrome", "chrome_131", "chrome_120", "chrome_115", "chrome_106",
++	"chrome_102", "chrome_96", "chrome_87",
++	"firefox", "safari", "edge", "android", "ios",
++}
++
++// IdentityProfile is the full device identity one installation presents.
++type IdentityProfile struct {
++	Model          string `koanf:"model"`
++	Make           string `koanf:"make"`
++	AndroidVersion string `koanf:"android_version"`
++	AndroidAPI     string `koanf:"android_api"`
++	Build          string `koanf:"build"`
++	CronetVersion  string `koanf:"cronet_version"`
++	Language       string `koanf:"language"`
++	ClientVersion  int64  `koanf:"client_version"`
++	AuthUserAgent  string `koanf:"auth_user_agent"`
++	TLSFingerprint string `koanf:"tls_fingerprint"`
++	SaverModel     string `koanf:"saver_model"`
++	QuotaModel     string `koanf:"quota_model"`
++	CreatedAt      string `koanf:"created_at"`
++	Seed           int64  `koanf:"seed"`
++}
++
++// RandomIdentity returns a coherent, unique device identity.
++// The model is always a first generation Pixel or Pixel XL, which is what
++// carries the permanent original-quality backup entitlement.
++func RandomIdentity(rnd *rand.Rand) IdentityProfile {
++	p := pixelBuilds[rnd.Intn(len(pixelBuilds))]
++	profile := IdentityProfile{
++		Model:          p.Model,
++		Make:           "Google",
++		AndroidVersion: p.AndroidVer,
++		AndroidAPI:     p.AndroidAPI,
++		Build:          p.Build,
++		CronetVersion:  p.CronetVersion,
++		Language:       languageProfiles[rnd.Intn(len(languageProfiles))],
++		ClientVersion:  clientVersionCodes[rnd.Intn(len(clientVersionCodes))],
++		TLSFingerprint: tlsFingerprintProfiles[rnd.Intn(len(tlsFingerprintProfiles))],
++		SaverModel:     "Pixel 2",
++		QuotaModel:     "Pixel 8",
++	}
++	profile.AuthUserAgent = profile.AuthUserAgentFor()
++	profile.Seed = rnd.Int63()
++	profile.CreatedAt = time.Now().Format(time.RFC3339)
++	return profile
++}
++
++// AuthUserAgentFor renders the GoogleAuth User-Agent for the profile.
++func (p IdentityProfile) AuthUserAgentFor() string {
++	return fmt.Sprintf("GoogleAuth/1.4 (%s %s); gzip", p.Model, p.Build)
++}
++
++// Describe renders the profile for logs and the identity command.
++func (p IdentityProfile) Describe() string {
++	return fmt.Sprintf(
++		"model=%s android=%s(API %s) build=%s cronet=%s client=%d lang=%s tls=%s",
++		p.Model, p.AndroidVersion, p.AndroidAPI, p.Build, p.CronetVersion,
++		p.ClientVersion, p.Language, p.TLSFingerprint,
++	)
++}
++
++// ApplyToDefaults makes the profile the built-in default for this process.
++// Environment variables still take precedence, so a profile can be overridden
++// per run without rebuilding.
++func (p IdentityProfile) ApplyToDefaults() {
++	DefaultDeviceModel = p.Model
++	DefaultDeviceMake = p.Make
++	DefaultDeviceAndroidVer = p.AndroidVersion
++	DefaultDeviceAndroidAPI = p.AndroidAPI
++	DefaultDeviceBuild = p.Build
++	DefaultClientVersionCode = fmt.Sprintf("%d", p.ClientVersion)
++	DefaultCronetVersion = p.CronetVersion
++	DefaultGoogleAuthUserAgent = p.AuthUserAgent
++	DefaultLanguage = p.Language
++	DefaultTLSFingerprint = p.TLSFingerprint
++	DefaultSaverModel = p.SaverModel
++	DefaultQuotaModel = p.QuotaModel
++}
++
++// ProfilePath returns the file that stores the identity profile next to the
++// given config path.
++func ProfilePath(configPath string) string {
++	dir := "."
++	if configPath != "" {
++		dir = filepath.Dir(configPath)
++	}
++	return filepath.Join(dir, "identity.profile")
++}
++
++// LoadProfile reads an identity profile from disk. A missing file is not an
++// error; it simply means the build defaults stay in effect.
++func LoadProfile(configPath string) (*IdentityProfile, error) {
++	path := ProfilePath(configPath)
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil, err
++	}
++	var p IdentityProfile
++	values := parseKeyValues(string(data))
++	p.Model = values["model"]
++	p.Make = values["make"]
++	p.AndroidVersion = values["android_version"]
++	p.AndroidAPI = values["android_api"]
++	p.Build = values["build"]
++	p.CronetVersion = values["cronet_version"]
++	p.Language = values["language"]
++	p.ClientVersion = parseInt64(values["client_version"])
++	p.AuthUserAgent = values["auth_user_agent"]
++	p.TLSFingerprint = values["tls_fingerprint"]
++	p.SaverModel = values["saver_model"]
++	p.QuotaModel = values["quota_model"]
++	p.CreatedAt = values["created_at"]
++	p.Seed = parseInt64(values["seed"])
++	if p.Model == "" {
++		return nil, fmt.Errorf("identity profile is missing the model field")
++	}
++	return &p, nil
++}
++
++// SaveProfile writes an identity profile to disk.
++func SaveProfile(configPath string, p IdentityProfile) error {
++	path := ProfilePath(configPath)
++	var b strings.Builder
++	write := func(k, v string) {
++		b.WriteString(k)
++		b.WriteString("=")
++		b.WriteString(v)
++		b.WriteString("\n")
++	}
++	write("model", p.Model)
++	write("make", p.Make)
++	write("android_version", p.AndroidVersion)
++	write("android_api", p.AndroidAPI)
++	write("build", p.Build)
++	write("cronet_version", p.CronetVersion)
++	write("language", p.Language)
++	write("client_version", fmt.Sprintf("%d", p.ClientVersion))
++	write("auth_user_agent", p.AuthUserAgent)
++	write("tls_fingerprint", p.TLSFingerprint)
++	write("saver_model", p.SaverModel)
++	write("quota_model", p.QuotaModel)
++	write("created_at", p.CreatedAt)
++	write("seed", fmt.Sprintf("%d", p.Seed))
++	return os.WriteFile(path, []byte(b.String()), 0o600)
++}
++
++// parseKeyValues reads a simple key=value file.
++func parseKeyValues(text string) map[string]string {
++	out := map[string]string{}
++	for _, line := range strings.Split(text, "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		k, v, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
++	}
++	return out
++}
++
++// parseInt64 parses a decimal integer, returning 0 on failure.
++func parseInt64(text string) int64 {
++	var n int64
++	for _, c := range text {
++		if c < '0' || c > '9' {
++			return 0
++		}
++		n = n*10 + int64(c-'0')
++	}
++	return n
++}
+diff --git a/core/livephoto_upload.go b/core/livephoto_upload.go
+index 3ba3866..ac58dc6 100644
+--- a/core/livephoto_upload.go
++++ b/core/livephoto_upload.go
+@@ -16,6 +16,12 @@ type livePhotoUploadAPI interface {
+ 	ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error)
+ }
+ 
++// resumableUploadAPI is implemented by clients that can continue an upload
++// session instead of sending the whole file again.
++type resumableUploadAPI interface {
++	UploadFileResumable(ctx context.Context, filePath string, uploadToken string, shaHashB64 string, onProgress UploadProgressCallback) (ScottyFinalizeToken, error)
++}
++
+ type LivePhotoUploadOptions struct {
+ 	Policy                     LivePhotoCommitPolicy
+ 	DeleteFromHost             bool
+@@ -272,6 +278,9 @@ func uploadLivePhotoComponent(
+ 			Attempt:       attempt,
+ 		})
+ 	}
++	if resumable, ok := api.(resumableUploadAPI); ok {
++		return resumable.UploadFileResumable(ctx, componentPath, uploadSession, base64.StdEncoding.EncodeToString(hash), progress)
++	}
+ 	return api.UploadFileWithProgress(ctx, componentPath, uploadSession, progress)
+ }
+ 
+diff --git a/core/resumable.go b/core/resumable.go
+new file mode 100644
+index 0000000..4a8d803
+--- /dev/null
++++ b/core/resumable.go
+@@ -0,0 +1,560 @@
++package core
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Resumable uploads on the mobile upload endpoint.
++//
++// The endpoint stores a file in slices. A request carrying
++// "Content-Range: bytes <start>-<end>/<total>" stores only that slice and
++// answers 308 Resume Incomplete with a "Range: bytes=0-<received-1>" header,
++// where <received> is the number of bytes the server holds for the session.
++// The slice that covers the end of the file answers 200 with the Scotty
++// finalize token.
++//
++// The offset of a session can be asked for at any time with an empty request
++// carrying "Content-Range: bytes */<total>"; the answer is the same 308 with
++// a Range header. A request at the wrong offset is refused with 503 and a
++// message naming the number of bytes the server already holds.
++//
++// That is what makes an interrupted upload resumable: the client asks the
++// server what it has and continues from there instead of sending the file
++// again from the first byte.
++
++// UploadChunkSizeEnv overrides the slice size used for resumable uploads.
++const UploadChunkSizeEnv = "GOTOHP_UPLOAD_CHUNK_SIZE"
++
++const (
++	// DefaultUploadChunkSize is the slice size used for resumable uploads.
++	DefaultUploadChunkSize = 16 * 1024 * 1024
++	// MinResumableFileSize is the smallest file uploaded in slices. Below it
++	// one request costs less than the extra round trips.
++	MinResumableFileSize = 8 * 1024 * 1024
++	// maxSliceAttempts bounds the retries of one slice before the upload is
++	// given up.
++	maxSliceAttempts = 5
++)
++
++// statusResumeIncomplete is the 308 answer the upload endpoint gives while it
++// waits for the rest of the file. net/http has no constant for it.
++const statusResumeIncomplete = 308
++
++// uploadMediaURL is the endpoint that stores the bytes of an upload session.
++func uploadMediaURL(uploadToken string) string {
++	return "https://photos.googleapis.com/data/upload/uploadmedia/interactive?upload_id=" + uploadToken
++}
++
++// errResumableUnsupported marks a server that does not behave as the slice
++// protocol expects. The upload then falls back to a single request.
++var errResumableUnsupported = errors.New("server does not support resumable uploads")
++
++// errUploadSessionGone marks an upload session the server no longer knows,
++// for example because it expired. A new session has to be opened.
++var errUploadSessionGone = errors.New("upload session is no longer available")
++
++// uploadChunkSize returns the slice size to use.
++func uploadChunkSize() int64 {
++	raw := strings.TrimSpace(os.Getenv(UploadChunkSizeEnv))
++	if raw == "" {
++		return DefaultUploadChunkSize
++	}
++	size, err := strconv.ParseInt(raw, 10, 64)
++	if err != nil || size <= 0 {
++		return DefaultUploadChunkSize
++	}
++	return size
++}
++
++// uploadSliceResult is the outcome of storing one slice.
++type uploadSliceResult struct {
++	// status is the HTTP status code of the answer.
++	status int
++	// received is the number of bytes the server holds for the session.
++	// It is -1 when the server did not report an offset.
++	received int64
++	// token holds the finalize token of a completed upload.
++	token []byte
++	// body is the response body, used for error messages.
++	body string
++}
++
++// putUploadSlice stores the bytes [start,end] of the session's file.
++func (a *Api) putUploadSlice(ctx context.Context, uploadURL string, start, end, total int64, body io.Reader) (*uploadSliceResult, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, body)
++	if err != nil {
++		return nil, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = end - start + 1
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return nil, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read response body: %w", err)
++	}
++
++	result := &uploadSliceResult{
++		status:   resp.StatusCode,
++		received: receivedFromRangeHeader(resp.Header.Get("Range")),
++		token:    bodyBytes,
++	}
++	if resp.StatusCode >= 400 {
++		result.body = string(bodyBytes)
++		if offset, ok := receivedFromErrorMessage(result.body); ok {
++			result.received = offset
++		}
++	}
++	return result, nil
++}
++
++// queryUploadReceived asks the session how many bytes it holds.
++//
++// The answer is 308 with a Range header; a session that is already complete
++// answers 200 with the finalize token.
++func (a *Api) queryUploadReceived(ctx context.Context, uploadURL string, total int64) (int64, bool, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, nil)
++	if err != nil {
++		return 0, false, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = 0
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return 0, false, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", fmt.Sprintf("bytes */%d", total))
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return 0, false, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return 0, false, fmt.Errorf("failed to read response body: %w", err)
++	}
++
++	switch {
++	case resp.StatusCode == statusResumeIncomplete:
++		received := receivedFromRangeHeader(resp.Header.Get("Range"))
++		if received < 0 {
++			// The server answers a session it has not received bytes for
++			// without a Range header. The session is empty.
++			received = 0
++		}
++		return received, false, nil
++	case resp.StatusCode == http.StatusOK:
++		// The session is already complete.
++		return total, true, nil
++	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
++		return 0, false, errUploadSessionGone
++	default:
++		return 0, false, fmt.Errorf("upload session query failed with status %d: %s", resp.StatusCode, string(bodyBytes))
++	}
++}
++
++// receivedFromRangeHeader turns "bytes=0-4194303" into 4194304.
++func receivedFromRangeHeader(header string) int64 {
++	if header == "" {
++		return -1
++	}
++	header = strings.TrimSpace(header)
++	if !strings.HasPrefix(header, "bytes=") {
++		return -1
++	}
++	spec := strings.TrimPrefix(header, "bytes=")
++	separator := strings.IndexAny(spec, "-/")
++	if separator < 0 {
++		return -1
++	}
++	last, err := strconv.ParseInt(spec[separator+1:], 10, 64)
++	if err != nil {
++		return -1
++	}
++	return last + 1
++}
++
++// receivedFromErrorMessage reads the byte count out of the message the server
++// sends when a slice arrives at the wrong offset.
++//
++//	"... already uploaded size of 4194304 byte(s)."
++var receivedFromErrorMessagePattern = regexp.MustCompile(`already uploaded size of (\d+) byte`)
++
++func receivedFromErrorMessage(message string) (int64, bool) {
++	match := receivedFromErrorMessagePattern.FindStringSubmatch(message)
++	if len(match) != 2 {
++		return 0, false
++	}
++	value, err := strconv.ParseInt(match[1], 10, 64)
++	if err != nil {
++		return 0, false
++	}
++	return value, true
++}
++
++// uploadFileResumable stores the file in slices and continues from the
++// server's offset when a request fails.
++//
++// It reports whether the resumable protocol was used. A server that refuses
++// the slice protocol is reported with errResumableUnsupported so the caller
++// can fall back to a single request.
++func (a *Api) uploadFileResumable(
++	ctx context.Context,
++	filePath string,
++	uploadToken string,
++	fileSize int64,
++	onProgress UploadProgressCallback,
++) (ScottyFinalizeToken, bool, error) {
++	uploadURL := uploadMediaURL(uploadToken)
++
++	file, err := os.Open(filePath)
++	if err != nil {
++		return ScottyFinalizeToken{}, false, fmt.Errorf("error opening file: %w", err)
++	}
++	defer func() { _ = file.Close() }()
++
++	chunkSize := uploadChunkSize()
++
++	// The session may already hold bytes from an earlier run. The server
++	// knows how many, so ask it instead of guessing.
++	offset, complete, err := a.queryUploadReceived(ctx, uploadURL, fileSize)
++	if err != nil {
++		if errors.Is(err, errUploadSessionGone) {
++			return ScottyFinalizeToken{}, false, errUploadSessionGone
++		}
++		return ScottyFinalizeToken{}, false, err
++	}
++	if complete {
++		// The session was finished before the process stopped. The finalize
++		// token has to be fetched again.
++		token, ferr := a.fetchFinalizeToken(ctx, uploadURL)
++		if ferr != nil {
++			return ScottyFinalizeToken{}, false, ferr
++		}
++		return token, true, nil
++	}
++
++	attempt := 1
++	for attempt <= maxSliceAttempts {
++		if ctx.Err() != nil {
++			return ScottyFinalizeToken{}, false, ctx.Err()
++		}
++		if offset >= fileSize {
++			offset = fileSize - 1
++		}
++		end := offset + chunkSize - 1
++		if end > fileSize-1 {
++			end = fileSize - 1
++		}
++
++		section := io.NewSectionReader(file, offset, end-offset+1)
++		var reader io.Reader = section
++		if onProgress != nil {
++			base := offset
++			reader = NewProgressReader(section, fileSize, func(bytesRead, _ int64) {
++				onProgress(base+bytesRead, fileSize, attempt)
++			})
++		}
++
++		result, err := a.putUploadSlice(ctx, uploadURL, offset, end, fileSize, reader)
++		if err != nil {
++			// The request failed. The server may still hold the bytes that
++			// did arrive, so ask it where to continue.
++			if received, ok, qerr := a.queryUploadReceived(ctx, uploadURL, fileSize); qerr == nil && !ok && received > offset {
++				offset = received
++				attempt++
++				continue
++			}
++			return ScottyFinalizeToken{}, false, err
++		}
++
++		switch result.status {
++		case statusResumeIncomplete:
++			next := result.received
++			if next <= offset {
++				next = end + 1
++			}
++			if next > fileSize {
++				next = fileSize
++			}
++			offset = next
++			attempt = 1
++			continue
++
++		case http.StatusOK:
++			if end != fileSize-1 {
++				// The server finalized a partial file. The session cannot be
++				// used for the whole file.
++				return ScottyFinalizeToken{}, false, errResumableUnsupported
++			}
++			token, perr := ParseScottyFinalizeToken(result.token)
++			if perr != nil {
++				return ScottyFinalizeToken{}, false, fmt.Errorf("invalid upload finalize response: %w", perr)
++			}
++			if onProgress != nil {
++				// The last read of a slice is not reported by the progress
++				// reader, so the total is stated here.
++				onProgress(fileSize, fileSize, attempt)
++			}
++			return token, true, nil
++
++		case http.StatusServiceUnavailable, http.StatusBadRequest, http.StatusRequestedRangeNotSatisfiable:
++			if result.received >= 0 && result.received != offset {
++				// The server told us where it wants the bytes.
++				offset = result.received
++				attempt = 1
++				continue
++			}
++			return ScottyFinalizeToken{}, false, fmt.Errorf("upload slice failed with status %d: %s", result.status, result.body)
++
++		default:
++			return ScottyFinalizeToken{}, false, fmt.Errorf("upload slice failed with status %d: %s", result.status, result.body)
++		}
++	}
++
++	return ScottyFinalizeToken{}, false, fmt.Errorf("upload did not finish after %d attempts", maxSliceAttempts)
++}
++
++// fetchFinalizeToken asks a finished session for its finalize token.
++func (a *Api) fetchFinalizeToken(ctx context.Context, uploadURL string) (ScottyFinalizeToken, error) {
++	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, nil)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("error creating request: %w", err)
++	}
++	req.ContentLength = 0
++
++	bearerToken, err := a.BearerToken()
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to get bearer token: %w", err)
++	}
++	req.Header.Set("Accept-Encoding", "gzip")
++	req.Header.Set("Accept-Language", a.language)
++	req.Header.Set("User-Agent", a.userAgent)
++	req.Header.Set("Authorization", "Bearer "+bearerToken)
++	req.Header.Set("Content-Range", "bytes */*")
++
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	bodyBytes, err := ReadResponseBody(resp)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("failed to read response body: %w", err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		return ScottyFinalizeToken{}, fmt.Errorf("upload session query failed with status %d: %s", resp.StatusCode, string(bodyBytes))
++	}
++	token, err := ParseScottyFinalizeToken(bodyBytes)
++	if err != nil {
++		return ScottyFinalizeToken{}, fmt.Errorf("invalid upload finalize response: %w", err)
++	}
++	return token, nil
++}
++
++// ---------------------------------------------------------------------------
++// Upload journal
++// ---------------------------------------------------------------------------
++
++// UploadJournalFileName is the journal written next to the config file. It
++// holds the upload sessions of files that were not finished, so an upload
++// interrupted by a crash or a restart continues where it stopped.
++const UploadJournalFileName = "upload-journal.json"
++
++// uploadJournalEntry records one unfinished upload session.
++type uploadJournalEntry struct {
++	// Path is the absolute path of the file being uploaded.
++	Path string `json:"path"`
++	// SHA1 is the base64 SHA-1 of the file. A different file with the same
++	// path does not match the entry.
++	SHA1 string `json:"sha1"`
++	// Size is the size of the file in bytes.
++	Size int64 `json:"size"`
++	// UploadID is the upload session on the server.
++	UploadID string `json:"uploadId"`
++	// UpdatedAt is the Unix time of the last update.
++	UpdatedAt int64 `json:"updatedAt"`
++}
++
++// uploadJournal is the on-disk journal.
++type uploadJournal struct {
++	Version int                  `json:"version"`
++	Entries []uploadJournalEntry `json:"entries"`
++}
++
++const uploadJournalVersion = 1
++
++var uploadJournalMu sync.Mutex
++
++// UploadJournalPath returns the journal path next to the config file.
++func UploadJournalPath() string {
++	if ConfigPath == "" {
++		return ""
++	}
++	return filepath.Join(filepath.Dir(ConfigPath), UploadJournalFileName)
++}
++
++// readUploadJournal loads the journal. A missing or damaged journal is not
++// an error: it only means there is nothing to continue.
++func readUploadJournal() map[string]uploadJournalEntry {
++	entries := map[string]uploadJournalEntry{}
++	path := UploadJournalPath()
++	if path == "" {
++		return entries
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return entries
++	}
++	var journal uploadJournal
++	if err := json.Unmarshal(data, &journal); err != nil {
++		return entries
++	}
++	for _, entry := range journal.Entries {
++		if entry.Path == "" || entry.UploadID == "" {
++			continue
++		}
++		entries[journalKey(entry.Path)] = entry
++	}
++	return entries
++}
++
++// writeUploadJournal stores the journal. The file is written through a
++// temporary file so a crash cannot leave a half written journal behind.
++func writeUploadJournal(entries map[string]uploadJournalEntry) {
++	path := UploadJournalPath()
++	if path == "" {
++		return
++	}
++	journal := uploadJournal{Version: uploadJournalVersion}
++	for _, entry := range entries {
++		journal.Entries = append(journal.Entries, entry)
++	}
++	data, err := json.MarshalIndent(journal, "", "  ")
++	if err != nil {
++		return
++	}
++	temp := path + ".tmp"
++	if err := os.WriteFile(temp, data, 0o600); err != nil {
++		return
++	}
++	if err := os.Rename(temp, path); err != nil {
++		_ = os.Remove(temp)
++	}
++}
++
++// journalKey is the key an entry is stored under. Two paths that name the
++// same file must land on the same key, so separators and letter case do not
++// matter. A path written with forward slashes has to find the session of a
++// path written with backslashes, otherwise an interrupted upload starts
++// again instead of continuing.
++func journalKey(path string) string {
++	key := filepath.Clean(path)
++	if runtime.GOOS == "windows" {
++		key = strings.ToLower(key)
++	}
++	return key
++}
++
++// journalUpsert records an upload session for a file.
++func journalUpsert(path, sha1B64 string, size int64, uploadID string) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	entries[journalKey(path)] = uploadJournalEntry{
++		Path:      path,
++		SHA1:      sha1B64,
++		Size:      size,
++		UploadID:  uploadID,
++		UpdatedAt: time.Now().Unix(),
++	}
++	writeUploadJournal(entries)
++}
++
++// journalRemove forgets a finished upload.
++func journalRemove(path string) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	key := journalKey(path)
++	if _, ok := entries[key]; !ok {
++		return
++	}
++	delete(entries, key)
++	writeUploadJournal(entries)
++}
++
++// journalLookup returns the upload session of a file, when the journal holds
++// one for exactly this file. A file whose content or size changed does not
++// match, because the session on the server belongs to the old bytes.
++func journalLookup(path, sha1B64 string, size int64) (string, bool) {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	entry, ok := entries[journalKey(path)]
++	if !ok {
++		return "", false
++	}
++	if entry.SHA1 != sha1B64 || entry.Size != size {
++		return "", false
++	}
++	return entry.UploadID, true
++}
++
++// journalPrune removes the entries of files that no longer exist.
++func journalPrune() {
++	uploadJournalMu.Lock()
++	defer uploadJournalMu.Unlock()
++	entries := readUploadJournal()
++	changed := false
++	for path := range entries {
++		if _, err := os.Stat(path); err != nil {
++			delete(entries, path)
++			changed = true
++		}
++	}
++	if changed {
++		writeUploadJournal(entries)
++	}
++}
++
++// PruneUploadJournal drops the journal entries of files that are gone. It is
++// called when a run starts so the journal does not grow forever.
++func PruneUploadJournal() {
++	journalPrune()
++}
+diff --git a/core/resumable_test.go b/core/resumable_test.go
+new file mode 100644
+index 0000000..6313f1b
+--- /dev/null
++++ b/core/resumable_test.go
+@@ -0,0 +1,159 @@
++package core
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++)
++
++func TestReceivedFromRangeHeader(t *testing.T) {
++	cases := []struct {
++		header string
++		want   int64
++	}{
++		{"bytes=0-4194303", 4194304},
++		{"bytes=0-0", 1},
++		{"bytes=0-8388607", 8388608},
++		{"", -1},
++		{"items=0-10", -1},
++		{"bytes=abc", -1},
++	}
++	for _, c := range cases {
++		if got := receivedFromRangeHeader(c.header); got != c.want {
++			t.Errorf("receivedFromRangeHeader(%q) = %d, want %d", c.header, got, c.want)
++		}
++	}
++}
++
++func TestReceivedFromErrorMessage(t *testing.T) {
++	message := "Invalid request.  According to the Content-Range header, the upload offset is 4194305 byte(s), which exceeds already uploaded size of 4194304 byte(s)."
++	got, ok := receivedFromErrorMessage(message)
++	if !ok {
++		t.Fatal("expected the offset to be found")
++	}
++	if got != 4194304 {
++		t.Errorf("receivedFromErrorMessage = %d, want 4194304", got)
++	}
++	if _, ok := receivedFromErrorMessage("some other error"); ok {
++		t.Error("expected no offset in an unrelated message")
++	}
++}
++
++func TestUploadChunkSize(t *testing.T) {
++	t.Setenv(UploadChunkSizeEnv, "")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want %d", got, DefaultUploadChunkSize)
++	}
++	t.Setenv(UploadChunkSizeEnv, "1048576")
++	if got := uploadChunkSize(); got != 1048576 {
++		t.Errorf("uploadChunkSize() = %d, want 1048576", got)
++	}
++	t.Setenv(UploadChunkSizeEnv, "not a number")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want the default", got)
++	}
++	t.Setenv(UploadChunkSizeEnv, "0")
++	if got := uploadChunkSize(); got != DefaultUploadChunkSize {
++		t.Errorf("uploadChunkSize() = %d, want the default", got)
++	}
++}
++
++func TestUploadJournalIgnoresPathSpelling(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	path := filepath.Join(dir, "clip.mp4")
++	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	journalUpsert(path, "hash", 4, "session-1")
++
++	// The same file written with the other separator, and in a different
++	// case on Windows, has to find the same session.
++	other := filepath.ToSlash(path)
++	if runtime.GOOS == "windows" {
++		other = strings.ToUpper(other)
++	}
++	uploadID, ok := journalLookup(other, "hash", 4)
++	if !ok {
++		t.Fatalf("expected the session to be found for %q", other)
++	}
++	if uploadID != "session-1" {
++		t.Errorf("uploadID = %q, want %q", uploadID, "session-1")
++	}
++
++	// And it has to be removable through either spelling.
++	journalRemove(other)
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Error("expected the entry to be gone after remove")
++	}
++}
++
++func TestUploadJournalRoundTrip(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	path := filepath.Join(dir, "clip.mp4")
++	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Fatal("expected no journal entry for an unknown file")
++	}
++
++	journalUpsert(path, "hash", 4, "session-1")
++
++	uploadID, ok := journalLookup(path, "hash", 4)
++	if !ok {
++		t.Fatal("expected a journal entry after upsert")
++	}
++	if uploadID != "session-1" {
++		t.Errorf("uploadID = %q, want %q", uploadID, "session-1")
++	}
++
++	// A file whose content or size changed does not match the entry.
++	if _, ok := journalLookup(path, "other hash", 4); ok {
++		t.Error("expected no match for a different hash")
++	}
++	if _, ok := journalLookup(path, "hash", 5); ok {
++		t.Error("expected no match for a different size")
++	}
++
++	journalRemove(path)
++	if _, ok := journalLookup(path, "hash", 4); ok {
++		t.Error("expected the entry to be gone after remove")
++	}
++}
++
++func TestUploadJournalPruneKeepsExistingFiles(t *testing.T) {
++	dir := t.TempDir()
++	previous := ConfigPath
++	ConfigPath = filepath.Join(dir, "gotohp.config")
++	t.Cleanup(func() { ConfigPath = previous })
++
++	existing := filepath.Join(dir, "there.jpg")
++	if err := os.WriteFile(existing, []byte("x"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	missing := filepath.Join(dir, "gone.jpg")
++
++	journalUpsert(existing, "hash", 1, "session-a")
++	journalUpsert(missing, "hash", 1, "session-b")
++
++	journalPrune()
++
++	if _, ok := journalLookup(existing, "hash", 1); !ok {
++		t.Error("expected the entry of an existing file to be kept")
++	}
++	if _, ok := journalLookup(missing, "hash", 1); ok {
++		t.Error("expected the entry of a missing file to be dropped")
++	}
++}
+diff --git a/core/resume_protocol_test.go b/core/resume_protocol_test.go
+new file mode 100644
+index 0000000..83f6204
+--- /dev/null
++++ b/core/resume_protocol_test.go
+@@ -0,0 +1,231 @@
++//go:build resumeprobe
++
++package core
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/base64"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// The tests in this file check the mobile upload endpoint against a real
++// account. They are behind the "resumeprobe" build tag because they need
++// credentials and traffic.
++//
++// None of them commits an upload, so the library is never changed: a test
++// only opens an upload session and stores bytes in it.
++//
++// Required environment:
++//   GOTOHP_PROBE_CONFIG  path to gotohp.config
++//   GOTOHP_PROBE_PROXY   optional proxy URL
++//   GOTOHP_PROBE_ACCOUNT optional account email
++//
++// Run with:
++//
++//	go test -tags resumeprobe -run TestResume -v ./core/
++
++// probeSession opens an upload session for a random file of the given size.
++func probeSession(t *testing.T, api *Api, size int64) (string, []byte) {
++	t.Helper()
++	payload := make([]byte, size)
++	if _, err := rand.Read(payload); err != nil {
++		t.Fatalf("rand: %v", err)
++	}
++	dir := t.TempDir()
++	file := filepath.Join(dir, "probe.bin")
++	if err := os.WriteFile(file, payload, 0o600); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	sum, err := CalculateSHA1(context.Background(), file)
++	if err != nil {
++		t.Fatalf("sha1: %v", err)
++	}
++	token, err := api.GetUploadToken(base64.StdEncoding.EncodeToString(sum), size)
++	if err != nil {
++		t.Fatalf("GetUploadToken: %v", err)
++	}
++	return token, payload
++}
++
++// probeAPI loads the config and returns a client for the account.
++func probeAPI(t *testing.T) *Api {
++	t.Helper()
++	configPath := os.Getenv("GOTOHP_PROBE_CONFIG")
++	if configPath == "" {
++		t.Skip("GOTOHP_PROBE_CONFIG not set")
++	}
++	if err := LoadConfig(configPath); err != nil {
++		t.Fatalf("LoadConfig: %v", err)
++	}
++	api, err := NewApi(ApiOptions{
++		Account: os.Getenv("GOTOHP_PROBE_ACCOUNT"),
++		Proxy:   os.Getenv("GOTOHP_PROBE_PROXY"),
++	})
++	if err != nil {
++		t.Fatalf("NewApi: %v", err)
++	}
++	return api
++}
++
++// TestResumeProtocol documents what the endpoint answers. It checks that the
++// endpoint stores slices, that it reports the offset it holds, and that it
++// refuses a slice at the wrong offset.
++func TestResumeProtocol(t *testing.T) {
++	api := probeAPI(t)
++
++	total := 8 * 1024 * 1024
++	half := total / 2
++	token, payload := probeSession(t, api, int64(total))
++	url := uploadMediaURL(token)
++
++	bearer, err := api.BearerToken()
++	if err != nil {
++		t.Fatalf("BearerToken: %v", err)
++	}
++	put := func(label string, hdr map[string]string, body []byte) {
++		req, err := http.NewRequest("PUT", url, bytes.NewReader(body))
++		if err != nil {
++			t.Fatalf("%s: %v", label, err)
++		}
++		req.ContentLength = int64(len(body))
++		req.Header.Set("Accept-Encoding", "gzip")
++		req.Header.Set("Accept-Language", api.language)
++		req.Header.Set("User-Agent", api.userAgent)
++		req.Header.Set("Authorization", "Bearer "+bearer)
++		for k, v := range hdr {
++			req.Header.Set(k, v)
++		}
++		resp, err := api.client.Do(req)
++		if err != nil {
++			t.Fatalf("%s: %v", label, err)
++		}
++		defer func() { _ = resp.Body.Close() }()
++		respBody, _ := ReadResponseBody(resp)
++		fmt.Printf("PROBE %-24s status=%d bodyLen=%d range=%q\n",
++			label, resp.StatusCode, len(respBody), resp.Header.Get("Range"))
++		if len(respBody) > 0 && len(respBody) < 400 {
++			fmt.Printf("        text: %s\n", string(respBody))
++		}
++	}
++
++	// The first slice is stored and the server says how much it holds.
++	put("first_slice", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes 0-%d/%d", half-1, total),
++	}, payload[:half])
++
++	// The session can be asked for its offset with an empty request.
++	put("query_offset", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes */%d", total),
++	}, nil)
++
++	// A slice at the wrong offset is refused, and the answer names the
++	// offset the server expects.
++	put("wrong_offset", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes %d-%d/%d", half+1, total-1, total),
++	}, payload[half+1:])
++
++	// The last slice at the right offset finishes the upload.
++	put("last_slice", map[string]string{
++		"Content-Range": fmt.Sprintf("bytes %d-%d/%d", half, total-1, total),
++	}, payload[half:])
++}
++
++// TestResumeAcrossRestart checks the whole resume chain:
++//
++//  1. a first slice is stored, then the process "dies"
++//  2. the journal keeps the upload session
++//  3. a fresh API instance reads the journal and continues the upload
++//  4. the bytes that were already stored are not sent again
++//
++// Nothing is committed, so the library is not touched.
++func TestResumeAcrossRestart(t *testing.T) {
++	api := probeAPI(t)
++
++	total := 12 * 1024 * 1024
++	chunk := 4 * 1024 * 1024
++	token, payload := probeSession(t, api, int64(total))
++
++	dir := t.TempDir()
++	file := filepath.Join(dir, "resume.bin")
++	if err := os.WriteFile(file, payload, 0o600); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	sum, err := CalculateSHA1(context.Background(), file)
++	if err != nil {
++		t.Fatalf("sha1: %v", err)
++	}
++	sumB64 := base64.StdEncoding.EncodeToString(sum)
++
++	// Step 1: store the first slice only, as if the upload was cut short.
++	uploadURL := uploadMediaURL(token)
++	first, err := api.putUploadSlice(context.Background(), uploadURL, 0, int64(chunk)-1, int64(total), bytes.NewReader(payload[:chunk]))
++	if err != nil {
++		t.Fatalf("putUploadSlice: %v", err)
++	}
++	if first.status != statusResumeIncomplete {
++		t.Fatalf("first slice status = %d, want 308", first.status)
++	}
++	stored := first.received
++	fmt.Printf("RESUME first slice stored, server holds %d bytes\n", stored)
++
++	// Step 2: the journal keeps the session, as the upload code does.
++	journalUpsert(file, sumB64, int64(total), token)
++
++	// Step 3: a fresh process reads the journal and continues.
++	journaledToken, ok := journalLookup(file, sumB64, int64(total))
++	if !ok {
++		t.Fatal("expected the journal to hold the session")
++	}
++	if journaledToken != token {
++		t.Fatalf("journal token = %q, want %q", journaledToken, token)
++	}
++
++	minUploaded := int64(-1)
++	maxUploaded := int64(0)
++	progress := func(bytesUploaded, bytesTotal int64, attempt int) {
++		if minUploaded < 0 || bytesUploaded < minUploaded {
++			minUploaded = bytesUploaded
++		}
++		if bytesUploaded > maxUploaded {
++			maxUploaded = bytesUploaded
++		}
++	}
++
++	finalize, err := api.UploadFileResumable(context.Background(), file, journaledToken, sumB64, progress)
++	if err != nil {
++		t.Fatalf("UploadFileResumable: %v", err)
++	}
++	if len(finalize.Raw) == 0 {
++		t.Fatal("expected a finalize token")
++	}
++	fmt.Printf("RESUME finished, progress range %d..%d of %d\n", minUploaded, maxUploaded, total)
++
++	// Step 4: the bytes that were already stored must not be sent again.
++	if minUploaded < stored {
++		t.Errorf("progress went back to %d, want at least %d: the upload restarted", minUploaded, stored)
++	}
++	if maxUploaded < int64(total) {
++		t.Errorf("progress reached %d, want %d", maxUploaded, total)
++	}
++
++	// The server must now hold the whole file.
++	received, complete, err := api.queryUploadReceived(context.Background(), uploadURL, int64(total))
++	if err != nil {
++		t.Fatalf("queryUploadReceived: %v", err)
++	}
++	if !complete && received != int64(total) {
++		t.Errorf("server holds %d bytes, want %d", received, total)
++	}
++
++	// The finished upload must not stay in the journal.
++	journalRemove(file)
++	if _, ok := journalLookup(file, sumB64, int64(total)); ok {
++		t.Error("expected the journal entry to be removed")
++	}
++}
+diff --git a/core/tlsfingerprint.go b/core/tlsfingerprint.go
+new file mode 100644
+index 0000000..eedc988
+--- /dev/null
++++ b/core/tlsfingerprint.go
+@@ -0,0 +1,247 @@
++package core
++
++import (
++	"bufio"
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"fmt"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"strings"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++)
++
++// TLS fingerprint emulation.
++//
++// The upstream client uses Go's standard crypto/tls, whose ClientHello
++// produces a JA3/JA4 hash that is identical for every installation of the
++// binary. Emulating a real browser ClientHello makes the transport look like
++// ordinary browser traffic instead of a fleet of identical Go clients.
++//
++// The emulation is best effort: if anything fails the caller falls back to the
++// standard Go TLS stack, so uploads keep working.
++
++// DefaultTLSFingerprint selects the ClientHello profile to emulate.
++var DefaultTLSFingerprint = "chrome"
++
++// TLSFingerprintName returns the effective TLS fingerprint profile name.
++func TLSFingerprintName() string {
++	return envOr("GOTOHP_TLS_FINGERPRINT", DefaultTLSFingerprint)
++}
++
++// tlsFingerprintEnabled reports whether fingerprint emulation is active.
++func tlsFingerprintEnabled() bool {
++	v := strings.ToLower(strings.TrimSpace(TLSFingerprintName()))
++	return v != "" && v != "off" && v != "none" && v != "0"
++}
++
++// chromeHelloID maps a profile name to a uTLS ClientHello ID.
++func chromeHelloID(profile string) (utls.ClientHelloID, bool) {
++	switch strings.ToLower(strings.TrimSpace(profile)) {
++	case "chrome", "":
++		return utls.HelloChrome_Auto, true
++	case "chrome_133", "chrome133":
++		return utls.HelloChrome_133, true
++	case "chrome_131", "chrome131":
++		return utls.HelloChrome_131, true
++	case "chrome_120", "chrome120":
++		return utls.HelloChrome_120, true
++	case "chrome_115", "chrome115":
++		return utls.HelloChrome_115_PQ, true
++	case "chrome_106", "chrome106":
++		return utls.HelloChrome_106_Shuffle, true
++	case "chrome_102", "chrome102":
++		return utls.HelloChrome_102, true
++	case "chrome_96", "chrome96":
++		return utls.HelloChrome_96, true
++	case "chrome_87", "chrome87":
++		return utls.HelloChrome_87, true
++	case "firefox", "firefox_120", "firefox120":
++		return utls.HelloFirefox_120, true
++	case "safari", "safari_16", "safari16":
++		return utls.HelloSafari_16_0, true
++	case "edge", "edge_106", "edge106":
++		return utls.HelloEdge_106, true
++	case "edge_85", "edge85":
++		return utls.HelloEdge_85, true
++	case "android", "android_11", "android11":
++		return utls.HelloAndroid_11_OkHttp, true
++	case "ios", "ios_14", "ios14":
++		return utls.HelloIOS_14, true
++	default:
++		return utls.ClientHelloID{}, false
++	}
++}
++
++// bufferedConn replays bytes that were read ahead while parsing the proxy
++// CONNECT response.
++type bufferedConn struct {
++	net.Conn
++	reader *bufio.Reader
++}
++
++func (c *bufferedConn) Read(p []byte) (int, error) {
++	return c.reader.Read(p)
++}
++
++// proxyFromEnvironmentRaw returns the proxy URL configured through the
++// environment, matching the behaviour of http.ProxyFromEnvironment.
++func proxyFromEnvironmentRaw() string {
++	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"} {
++		raw := strings.TrimSpace(os.Getenv(key))
++		if raw != "" {
++			return raw
++		}
++	}
++	return ""
++}
++
++// dialThroughProxy opens a tunnel to targetAddr through an HTTP proxy.
++func dialThroughProxy(ctx context.Context, proxyURL *url.URL, targetAddr string, timeout time.Duration) (net.Conn, error) {
++	proxyAddr := proxyURL.Host
++	if proxyAddr == "" {
++		proxyAddr = proxyURL.Opaque
++	}
++	if proxyURL.Port() == "" {
++		switch strings.ToLower(proxyURL.Scheme) {
++		case "https":
++			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "443")
++		default:
++			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "80")
++		}
++	}
++
++	dialer := &net.Dialer{Timeout: timeout}
++	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
++	if err != nil {
++		return nil, err
++	}
++
++	req := &http.Request{
++		Method: http.MethodConnect,
++		URL:    &url.URL{Opaque: targetAddr},
++		Host:   targetAddr,
++		Header: http.Header{},
++	}
++	if user := proxyURL.User; user != nil {
++		password, _ := user.Password()
++		req.Header.Set("Proxy-Authorization", "Basic "+basicAuth(user.Username(), password))
++	}
++
++	if deadline, ok := ctx.Deadline(); ok {
++		_ = conn.SetDeadline(deadline)
++	} else {
++		_ = conn.SetDeadline(time.Now().Add(timeout))
++	}
++
++	if err := req.Write(conn); err != nil {
++		conn.Close()
++		return nil, err
++	}
++
++	br := bufio.NewReader(conn)
++	resp, err := http.ReadResponse(br, req)
++	if err != nil {
++		conn.Close()
++		return nil, err
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		conn.Close()
++		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
++	}
++	_ = conn.SetDeadline(time.Time{})
++
++	return &bufferedConn{Conn: conn, reader: br}, nil
++}
++
++// basicAuth builds a base64 encoded basic auth credential.
++func basicAuth(user, password string) string {
++	return base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
++}
++
++// newFingerprintDialer returns a dialer that performs a uTLS handshake with
++// the selected browser profile, optionally tunnelling through an HTTP proxy.
++func newFingerprintDialer(profile string, proxyURL *url.URL, timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		host, _, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, err
++		}
++
++		helloID, ok := chromeHelloID(profile)
++		if !ok {
++			return nil, fmt.Errorf("unsupported TLS fingerprint profile: %s", profile)
++		}
++
++		var rawConn net.Conn
++		if proxyURL != nil {
++			rawConn, err = dialThroughProxy(ctx, proxyURL, addr, timeout)
++		} else {
++			dialer := &net.Dialer{Timeout: timeout}
++			rawConn, err = dialer.DialContext(ctx, network, addr)
++		}
++		if err != nil {
++			return nil, err
++		}
++
++		spec, err := utls.UTLSIdToSpec(helloID)
++		if err != nil {
++			rawConn.Close()
++			return nil, err
++		}
++		// Speak only HTTP/1.1 in ALPN: the connection returned here is not a
++		// *tls.Conn, so the standard library cannot negotiate HTTP/2 on it.
++		for i := range spec.Extensions {
++			if alpn, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
++				alpn.AlpnProtocols = []string{"http/1.1"}
++			}
++		}
++
++		uconn := utls.UClient(rawConn, &utls.Config{
++			ServerName: host,
++			MinVersion: tls.VersionTLS12,
++		}, utls.HelloCustom)
++
++		if err := uconn.ApplyPreset(&spec); err != nil {
++			rawConn.Close()
++			return nil, err
++		}
++		if err := uconn.HandshakeContext(ctx); err != nil {
++			rawConn.Close()
++			return nil, err
++		}
++		state := uconn.ConnectionState()
++		if !state.HandshakeComplete || len(state.PeerCertificates) == 0 {
++			rawConn.Close()
++			return nil, fmt.Errorf("TLS handshake did not complete")
++		}
++		return uconn, nil
++	}
++}
++
++// applyTLSFingerprint installs the fingerprint dialer on the transport when
++// emulation is enabled. The standard TLSClientConfig is kept so certificate
++// verification still happens, and any failure falls back to the stock stack.
++func applyTLSFingerprint(transport *http.Transport, proxyURL *url.URL, timeout time.Duration) {
++	if !tlsFingerprintEnabled() {
++		return
++	}
++	profile := TLSFingerprintName()
++	dialTLS := newFingerprintDialer(profile, proxyURL, timeout)
++
++	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++		conn, err := dialTLS(ctx, network, addr)
++		if err == nil {
++			return conn, nil
++		}
++		// Fall back to the standard Go TLS stack so uploads keep working.
++		d := &tls.Dialer{Config: transport.TLSClientConfig, NetDialer: &net.Dialer{Timeout: timeout}}
++		return d.DialContext(ctx, network, addr)
++	}
++}
+diff --git a/core/upload.go b/core/upload.go
+index 39a0295..619440f 100644
+--- a/core/upload.go
++++ b/core/upload.go
+@@ -6,11 +6,13 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"math/rand"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ // FilesDroppedEvent is emitted when files are dropped on any drop zone
+@@ -123,6 +125,8 @@ type ThreadStatus struct {
+ // the manager's UploadReporter; UploadStop marks the end of the run.
+ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
+ 	opts = opts.normalized()
++	// Forget the sessions of files that are gone.
++	PruneUploadJournal()
+ 	m.mu.Lock()
+ 	if m.running {
+ 		m.mu.Unlock()
+@@ -196,6 +200,10 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
+ 		m.reporter.TotalBytes(totalBytes)
+ 	}()
+ 
++	// Shuffle the work order. A fixed ordering is a strong behavioural
++	// fingerprint across installations of this client.
++	shuffleWorkItems(workItems)
++
+ 	// Don't start more threads than files to process
+ 	numWorkers := min(opts.Threads, len(workItems))
+ 
+@@ -599,6 +607,8 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 				FileName: fileName,
+ 				Message:  "Already in library",
+ 			})
++			// Nothing is left to upload for this file.
++			journalRemove(filePath)
+ 			if opts.DeleteFromHost {
+ 				if err := os.Remove(filePath); err != nil {
+ 					return mediakey, fmt.Errorf("file exists in library but failed to delete local copy: %w", err)
+@@ -625,9 +635,26 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		BytesTotal:    fileSize,
+ 	})
+ 
+-	token, err := api.GetUploadToken(sha1_hash_b64, fileSize)
+-	if err != nil {
+-		return "", fmt.Errorf("error uploading file: %w", err)
++	// An upload that was interrupted earlier keeps its session in the
++	// journal. Reusing it lets the file continue from the offset the server
++	// already holds instead of starting again from the first byte.
++	token, resumed := journalLookup(filePath, sha1_hash_b64, fileSize)
++	if resumed {
++		reporter.ThreadStatus(ThreadStatus{
++			WorkerID:      workerID,
++			Status:        "uploading",
++			FilePath:      filePath,
++			FileName:      fileName,
++			Message:       "Continuing interrupted upload...",
++			BytesUploaded: 0,
++			BytesTotal:    fileSize,
++		})
++	} else {
++		token, err = api.GetUploadToken(sha1_hash_b64, fileSize)
++		if err != nil {
++			return "", fmt.Errorf("error uploading file: %w", err)
++		}
++		journalUpsert(filePath, sha1_hash_b64, fileSize, token)
+ 	}
+ 
+ 	// Create progress callback for upload
+@@ -648,7 +675,7 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		})
+ 	}
+ 
+-	finalizeToken, err := api.UploadFileWithProgress(ctx, filePath, token, progressCallback)
++	finalizeToken, err := api.UploadFileResumable(ctx, filePath, token, sha1_hash_b64, progressCallback)
+ 	if err != nil {
+ 		return "", fmt.Errorf("error uploading file: %w", err)
+ 	}
+@@ -675,6 +702,9 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 		return "", fmt.Errorf("media key not received")
+ 	}
+ 
++	// The file is in the library: the session has served its purpose.
++	journalRemove(filePath)
++
+ 	if opts.DeleteFromHost {
+ 		if err := os.Remove(filePath); err != nil {
+ 			return mediaKey, fmt.Errorf("uploaded successfully but failed to delete file: %w", err)
+@@ -684,6 +714,46 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
+ 	return mediaKey, nil
+ }
+ 
++// shuffleWorkItems randomises the upload order.
++func shuffleWorkItems(items []UploadWorkItem) {
++	if len(items) < 2 {
++		return
++	}
++	rand.Shuffle(len(items), func(i, j int) {
++		items[i], items[j] = items[j], items[i]
++	})
++}
++
++// interUploadDelay returns a randomised pause before the next upload so the
++// request pattern does not look machine generated.
++func interUploadDelay() time.Duration {
++	base := envInt("GOTOHP_UPLOAD_DELAY_MIN_MS", 800)
++	spread := envInt("GOTOHP_UPLOAD_DELAY_JITTER_MS", 2400)
++	if base <= 0 && spread <= 0 {
++		return 0
++	}
++	if spread < 0 {
++		spread = 0
++	}
++	return time.Duration(base+rand.Intn(spread+1)) * time.Millisecond
++}
++
++// envInt reads a non-negative integer environment variable.
++func envInt(key string, fallback int) int {
++	v := strings.TrimSpace(os.Getenv(key))
++	if v == "" {
++		return fallback
++	}
++	n := 0
++	for _, c := range v {
++		if c < '0' || c > '9' {
++			return fallback
++		}
++		n = n*10 + int(c-'0')
++	}
++	return n
++}
++
+ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem, results chan<- FileUploadResult, opts UploadOptions) {
+ 	defer m.wg.Done()
+ 	cancel := m.getCancelChan()
+@@ -707,6 +777,16 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem,
+ 	}
+ 
+ 	for item := range workChan {
++		select {
++		case <-cancel:
++			m.reporter.ThreadStatus(ThreadStatus{
++				WorkerID: workerID,
++				Status:   "idle",
++				Message:  "Cancelled",
++			})
++			return
++		case <-time.After(interUploadDelay()):
++		}
+ 		select {
+ 		case <-cancel:
+ 			m.reporter.ThreadStatus(ThreadStatus{
+diff --git a/go.mod b/go.mod
+index 73b5100..0b131d3 100644
+--- a/go.mod
++++ b/go.mod
+@@ -11,6 +11,7 @@ require (
+ 	github.com/knadh/koanf/providers/file v1.2.1
+ 	github.com/knadh/koanf/providers/structs v1.0.1
+ 	github.com/knadh/koanf/v2 v2.4.1
++	github.com/refraction-networking/utls v1.8.2
+ 	github.com/spf13/cobra v1.10.2
+ 	github.com/spf13/pflag v1.1.0
+ 	github.com/tink-crypto/tink-go/v2 v2.9.0
+@@ -20,6 +21,7 @@ require (
+ )
+ 
+ require (
++	github.com/andybalholm/brotli v1.0.6 // indirect
+ 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
+ 	github.com/charmbracelet/harmonica v0.2.0 // indirect
+ 	github.com/charmbracelet/ultraviolet v0.0.0-20261008173134-6b8d4baf91b4 // indirect
+@@ -38,6 +40,7 @@ require (
+ 	github.com/godbus/dbus/v5 v5.2.4 // indirect
+ 	github.com/google/uuid v1.6.0 // indirect
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
++	github.com/klauspost/compress v1.18.7 // indirect
+ 	github.com/knadh/koanf/maps v0.1.3 // indirect
+ 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
+ 	github.com/mattn/go-isatty v0.0.24 // indirect
+diff --git a/go.sum b/go.sum
+index 1393001..995e338 100644
+--- a/go.sum
++++ b/go.sum
+@@ -4,6 +4,8 @@ charm.land/bubbletea/v2 v2.2.0 h1:qeO/8WGuwjkiptxsa381BxIDvAiRs+/AIwK65KQhfIA=
+ charm.land/bubbletea/v2 v2.2.0/go.mod h1:iQhXpKZdI+MYXzldkoJx/bV/EbGGvw3yrgyaqK5s+No=
+ charm.land/lipgloss/v2 v2.1.1 h1:F+vKWis9Kz3MFRsbICSDFtT1ZwVL+8f+36Dtg+OpKwc=
+ charm.land/lipgloss/v2 v2.1.1/go.mod h1:k79y/56yThpkJvbwyrcHr8MyZF42e84Q5fW9Ibu6LFc=
++github.com/andybalholm/brotli v1.0.6 h1:Yf9fFpf49Zrxb9NlQaluyE92/+X7UVHlhMNJN2sxfOI=
++github.com/andybalholm/brotli v1.0.6/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHGRSepvi9Eig=
+ github.com/aymanbagabas/go-udiff v0.4.1 h1:OEIrQ8maEeDBXQDoGCbbTTXYJMYRCRO1fnodZ12Gv5o=
+ github.com/aymanbagabas/go-udiff v0.4.1/go.mod h1:0L9PGwj20lrtmEMeyw4WKJ/TMyDtvAoK9bf2u/mNo3w=
+ github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12 h1:C34LW7dhWgjAaAOdNB8z2UCyJsXDjC6UTILljHuqOlI=
+@@ -57,6 +59,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
+ github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
+ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
+ github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
++github.com/klauspost/compress v1.18.7 h1:aUyZsS4kH3QTKurYhAOwAHxllVPnOthb3vPfnF1Ehjw=
++github.com/klauspost/compress v1.18.7/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
+ github.com/knadh/koanf/maps v0.1.3 h1:P1z7EvTqdFBrPYbzSvorvrpib+sjkUMxf0FVvA5NKK4=
+ github.com/knadh/koanf/maps v0.1.3/go.mod h1:npD/QZY3V6ghQDdcQzl1W4ICNVTkohC8E73eI2xW4yI=
+ github.com/knadh/koanf/parsers/yaml v1.1.1 h1:u70vV5IyaM0HvONh8HoqBC97oTgO33KcpZbTLiKVinU=
+@@ -83,6 +87,8 @@ github.com/ncruces/go-strftime v1.2.0 h1:YoXY6lZj7fKOGvyMS1pMFKFURdu6wXvnx5LYjyq
+ github.com/ncruces/go-strftime v1.2.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
+ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
++github.com/refraction-networking/utls v1.8.2 h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=
++github.com/refraction-networking/utls v1.8.2/go.mod h1:jkSOEkLqn+S/jtpEHPOsVv/4V4EVnelwbMQl4vCWXAM=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
+ github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 h1:e3d0GqpC//2tTV8c43tVSNmUS/NaR0JUXyqigUuc6Co=
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index e628d20..e7c1382 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -37,7 +37,7 @@ func IsCLIInvocation(args []string) bool {
+ 		case strings.HasPrefix(arg, "-"):
+ 			return false
+ 		default:
+-			return slices.Contains([]string{"upload", "credentials", "creds", "help", "version"}, arg)
++			return slices.Contains([]string{"upload", "credentials", "creds", "identity", "help", "version"}, arg)
+ 		}
+ 	}
+ 	return false
+@@ -79,7 +79,7 @@ func newRootCommand(info Info) *cobra.Command {
+ 	}
+ 	root.SetVersionTemplate("gotohp v{{.Version}}\n")
+ 	root.PersistentFlags().StringP("config", "c", "", "path to config file")
+-	root.AddCommand(newUploadCommand(), newCredentialsCommand(), &cobra.Command{
++	root.AddCommand(newUploadCommand(), newCredentialsCommand(), newIdentityCommand(), &cobra.Command{
+ 		Use:   "version",
+ 		Short: "Show version information",
+ 		Args:  cobra.NoArgs,
+diff --git a/internal/cli/identity.go b/internal/cli/identity.go
+new file mode 100644
+index 0000000..d30db19
+--- /dev/null
++++ b/internal/cli/identity.go
+@@ -0,0 +1,116 @@
++package cli
++
++import (
++	"fmt"
++	"math/rand"
++	"time"
++
++	"app/core"
++
++	"github.com/spf13/cobra"
++)
++
++// newIdentityCommand manages the emulated device identity.
++//
++// The upstream client hard-codes one Pixel profile, so every installation
++// looks identical on the wire. This command generates and stores a unique,
++// internally consistent profile per installation.
++func newIdentityCommand() *cobra.Command {
++	cmd := &cobra.Command{
++		Use:   "identity",
++		Short: "Show or generate the emulated device identity used for uploads",
++		Args:  cobra.NoArgs,
++		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++			// LoadConfig applies the stored identity profile to the defaults.
++			return core.LoadConfig(configPath)
++		},
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			return showIdentity(cmd)
++		},
++	}
++
++	gen := &cobra.Command{
++		Use:   "generate",
++		Short: "Generate a new unique device identity and store it next to the config",
++		Args:  cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			return generateIdentity(cmd)
++		},
++	}
++	gen.Flags().Int64("seed", 0, "deterministic seed (0 picks a random one)")
++	gen.Flags().String("model", "", "force a device model: Pixel or Pixel XL")
++	gen.Flags().String("tls", "", "force a TLS fingerprint profile, e.g. chrome_131")
++	gen.Flags().String("lang", "", "force the Accept-Language value, e.g. zh-CN")
++
++	cmd.AddCommand(gen)
++	return cmd
++}
++
++func showIdentity(cmd *cobra.Command) error {
++	configPath, _ := cmd.Flags().GetString("config")
++	if p, err := core.LoadProfile(configPath); err == nil {
++		fmt.Println("Stored profile:")
++		fmt.Println("  " + p.Describe())
++		fmt.Println("  auth user-agent : " + p.AuthUserAgent)
++		fmt.Println("  profile file    : " + core.ProfilePath(configPath))
++		fmt.Println()
++	}
++	fmt.Println("Effective identity:")
++	fmt.Printf("  device model    : %s\n", core.IdentityModel())
++	fmt.Printf("  device make     : %s\n", core.IdentityMake())
++	fmt.Printf("  android version : %s (API %d)\n", core.IdentityAndroidVer(), core.IdentityAndroidAPI())
++	fmt.Printf("  build           : %s\n", core.IdentityBuild())
++	fmt.Printf("  client version  : %d\n", core.IdentityClientVersionCode())
++	fmt.Printf("  cronet          : %s\n", core.IdentityCronetVersion())
++	fmt.Printf("  language        : %s\n", core.IdentityLanguage(""))
++	fmt.Printf("  app user-agent  : %s\n", core.AppUserAgent(core.IdentityLanguage("")))
++	fmt.Printf("  googleauth ua   : %s\n", core.IdentityAuthUserAgent())
++	fmt.Printf("  tls fingerprint : %s\n", core.TLSFingerprintName())
++	return nil
++}
++
++func generateIdentity(cmd *cobra.Command) error {
++	configPath, _ := cmd.Flags().GetString("config")
++	seed, _ := cmd.Flags().GetInt64("seed")
++	forcedModel, _ := cmd.Flags().GetString("model")
++	forcedTLS, _ := cmd.Flags().GetString("tls")
++	forcedLang, _ := cmd.Flags().GetString("lang")
++
++	if seed == 0 {
++		seed = time.Now().UnixNano()
++	}
++	rnd := rand.New(rand.NewSource(seed))
++	profile := core.RandomIdentity(rnd)
++
++	if forcedModel != "" {
++		profile.Model = forcedModel
++		profile.AuthUserAgent = profile.AuthUserAgentFor()
++	}
++	if forcedTLS != "" {
++		profile.TLSFingerprint = forcedTLS
++	}
++	if forcedLang != "" {
++		profile.Language = forcedLang
++	}
++
++	if err := core.SaveProfile(configPath, profile); err != nil {
++		return fmt.Errorf("saving identity profile: %w", err)
++	}
++
++	fmt.Println("Generated a new device identity:")
++	fmt.Println("  " + profile.Describe())
++	fmt.Println("  auth user-agent : " + profile.AuthUserAgent)
++	fmt.Println("  profile file    : " + core.ProfilePath(configPath))
++	fmt.Println("  seed            : " + fmt.Sprint(profile.Seed))
++	fmt.Println()
++	fmt.Println("This profile is used automatically on the next run.")
++	return nil
++}
++
++// ensureProfileLoaded applies a stored profile to the process defaults.
++func ensureProfileLoaded(configPath string) {
++	if p, err := core.LoadProfile(configPath); err == nil {
++		p.ApplyToDefaults()
++	}
++}
+diff --git a/internal/cli/progress.go b/internal/cli/progress.go
+new file mode 100644
+index 0000000..850a1cf
+--- /dev/null
++++ b/internal/cli/progress.go
+@@ -0,0 +1,119 @@
++package cli
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"sync"
++	"time"
++
++	"app/core"
++)
++
++// progressLine is one JSON line written while an upload runs.
++type progressLine struct {
++	Type     string `json:"type"`
++	File     string `json:"file"`
++	Uploaded int64  `json:"uploaded"`
++	Total    int64  `json:"total"`
++	Attempt  int    `json:"attempt"`
++}
++
++// progressState is the content of the progress file.
++type progressState struct {
++	Type  string         `json:"type"`
++	Files []progressLine `json:"files"`
++}
++
++// progressReporter forwards every event and writes one JSON line per
++// progress update. A caller that cannot use the terminal UI still learns how
++// far the upload got, and the numbers are the bytes the server confirmed.
++//
++// When a file path is set, the state is also written to that file so another
++// process can follow the upload while it runs.
++type progressReporter struct {
++	inner  core.UploadReporter
++	output io.Writer
++	path   string
++
++	mu       sync.Mutex
++	lastEmit map[string]time.Time
++	state    map[string]progressLine
++}
++
++func newProgressReporter(inner core.UploadReporter, output io.Writer, path string) *progressReporter {
++	return &progressReporter{
++		inner:    inner,
++		output:   output,
++		path:     path,
++		lastEmit: map[string]time.Time{},
++		state:    map[string]progressLine{},
++	}
++}
++
++func (r *progressReporter) UploadStart(start core.UploadBatchStart) { r.inner.UploadStart(start) }
++func (r *progressReporter) UploadStop()                             { r.inner.UploadStop() }
++func (r *progressReporter) TotalBytes(value int64)                  { r.inner.TotalBytes(value) }
++func (r *progressReporter) TotalBytesDelta(value int64)             { r.inner.TotalBytesDelta(value) }
++func (r *progressReporter) Warning(warning core.PreflightWarning)   { r.inner.Warning(warning) }
++func (r *progressReporter) FileResult(result core.FileUploadResult) { r.inner.FileResult(result) }
++func (r *progressReporter) AlbumProgress(status core.AlbumStatus)   { r.inner.AlbumProgress(status) }
++func (r *progressReporter) AlbumComplete(status core.AlbumStatus)   { r.inner.AlbumComplete(status) }
++func (r *progressReporter) AlbumError(albumErr core.AlbumError)     { r.inner.AlbumError(albumErr) }
++
++func (r *progressReporter) ThreadStatus(status core.ThreadStatus) {
++	r.inner.ThreadStatus(status)
++	if status.Status != "uploading" || status.BytesTotal <= 0 {
++		return
++	}
++
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	now := time.Now()
++	if last, ok := r.lastEmit[status.FilePath]; ok && now.Sub(last) < 250*time.Millisecond {
++		return
++	}
++	r.lastEmit[status.FilePath] = now
++
++	line := progressLine{
++		Type:     "progress",
++		File:     status.FilePath,
++		Uploaded: status.BytesUploaded,
++		Total:    status.BytesTotal,
++		Attempt:  status.Attempt,
++	}
++	r.state[status.FilePath] = line
++
++	if r.path != "" {
++		r.writeStateFile()
++	}
++	if r.output == nil {
++		return
++	}
++	encoded, err := json.Marshal(line)
++	if err != nil {
++		return
++	}
++	fmt.Fprintln(r.output, string(encoded))
++}
++
++// writeStateFile writes the current progress to the state file. The caller
++// holds the lock.
++func (r *progressReporter) writeStateFile() {
++	state := progressState{Type: "progress", Files: make([]progressLine, 0, len(r.state))}
++	for _, line := range r.state {
++		state.Files = append(state.Files, line)
++	}
++	data, err := json.Marshal(state)
++	if err != nil {
++		return
++	}
++	temp := r.path + ".tmp"
++	if err := os.WriteFile(temp, data, 0o600); err != nil {
++		return
++	}
++	if err := os.Rename(temp, r.path); err != nil {
++		_ = os.Remove(temp)
++	}
++}
+diff --git a/internal/cli/upload.go b/internal/cli/upload.go
+index ecfbf77..eae497f 100644
+--- a/internal/cli/upload.go
++++ b/internal/cli/upload.go
+@@ -399,7 +399,11 @@ func runUpload(paths []string, opts core.UploadOptions, settings uploadRunSettin
+ 	}
+ 	p := tea.NewProgram(model, programOptions...)
+ 
+-	uploadManager := core.NewUploadManager(teaReporter{p: p}, newLogger(parseLogLevel(settings.logLevel)))
++	reporter := core.UploadReporter(teaReporter{p: p})
++	if settings.progressJSON || settings.progressFile != "" {
++		reporter = newProgressReporter(reporter, os.Stdout, settings.progressFile)
++	}
++	uploadManager := core.NewUploadManager(reporter, newLogger(parseLogLevel(settings.logLevel)))
+ 	go uploadManager.Upload(paths, opts)
+ 
+ 	// Run until the upload manager reports UploadStop.
+diff --git a/internal/cli/upload_args.go b/internal/cli/upload_args.go
+index aba1ebd..28f46b6 100644
+--- a/internal/cli/upload_args.go
++++ b/internal/cli/upload_args.go
+@@ -44,6 +44,8 @@ func newUploadCommand() *cobra.Command {
+ 	f.Bool("ignore-apple-metadata", false, "match Live Photo pairs by filename stem instead of Apple metadata")
+ 	f.StringP("log-level", "l", "info", "log level: debug, info, warn, error")
+ 	f.Bool("no-tui", false, "disable the interactive progress UI")
++	f.Bool("progress-json", false, "write one JSON progress line per update to stdout")
++	f.String("progress-file", "", "write the upload progress to this file")
+ 
+ 	// Accepted for compatibility; skipping incomplete pairs is already the default.
+ 	f.Bool("skip-incomplete-live-photos", false, "")
+@@ -54,8 +56,10 @@ func newUploadCommand() *cobra.Command {
+ 
+ // uploadRunSettings holds CLI-only settings that are not part of UploadOptions.
+ type uploadRunSettings struct {
+-	logLevel string
+-	noTUI    bool
++	logLevel     string
++	noTUI        bool
++	progressJSON bool
++	progressFile string
+ }
+ 
+ func runUploadCommand(cmd *cobra.Command, paths []string) error {
+@@ -82,7 +86,19 @@ func runUploadCommand(cmd *cobra.Command, paths []string) error {
+ 
+ 	logLevel, _ := f.GetString("log-level")
+ 	noTUI, _ := f.GetBool("no-tui")
+-	return runUpload(paths, opts, uploadRunSettings{logLevel: logLevel, noTUI: noTUI})
++	progressJSON, _ := f.GetBool("progress-json")
++	progressFile, _ := f.GetString("progress-file")
++	if progressFile == "" {
++		// The environment variable lets a caller that cannot change the
++		// command line still receive the progress.
++		progressFile = os.Getenv("GOTOHP_PROGRESS_FILE")
++	}
++	return runUpload(paths, opts, uploadRunSettings{
++		logLevel:     logLevel,
++		noTUI:        noTUI,
++		progressJSON: progressJSON,
++		progressFile: progressFile,
++	})
+ }
+ 
+ // uploadOptionsFromFlags builds run options from defaults plus the parsed flags.

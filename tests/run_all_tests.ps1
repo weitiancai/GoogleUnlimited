@@ -15,6 +15,7 @@ $testFiles = @(
     "test_permissions.ps1",
     "test_lru_cache.ps1",
     "test_upload_progress.ps1",
+    "test_upload_timeout.ps1",
     "test_onedrive_and_reparse.ps1",
     "test_update_and_sweep.ps1"
 )

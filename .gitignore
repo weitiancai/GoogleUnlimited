@@ -18,6 +18,19 @@ gotohp.config
 *.log
 *.tmp
 *.bak
+watcher_state.json
+watcher_state.json.tmp
+nul
+
+# Credentials-adjacent local state (contains account token / device fingerprint)
+gotohp.config*
+identity.profile
+
+# Upload session journal of the custom upload engine (runtime state)
+upload-journal.json
+
+# Local Backup Archives (DO NOT COMMIT)
+backups/
 
 # OS Metadata
 Thumbs.db

@@ -63,6 +63,10 @@ The upload engine communicates directly with Google's mobile upload endpoints us
   - Verifies file size stability across multiple sampling checks and tests for exclusive write access before uploading. This prevents uploading partial files during active web downloads, screen recordings (OBS, Xbox Game Bar), or video rendering exports.
 - **Automatic Retry Queue**:
   - Upload failures are stored in a persistent `retry_queue` table and automatically retried every 30 seconds for up to 3 attempts before logging a permanent failure.
+- **Resumable Large-File Uploads**:
+  - Files of 8 MB and above are uploaded in slices, so a dropped connection or a killed upload costs one slice instead of the whole file.
+  - The upload engine asks the server which bytes it already holds and continues from there; the upload session is kept in `upload-journal.json`, so an upload interrupted by a crash or a restart resumes where it stopped.
+  - Falls back to a single-request upload when the server does not store slices.
 - **Background Startup Automation**:
   - **Windows**: Native invisible background execution via PowerShell hidden window style (`GoogleUnlimited.bat silent`) and Windows Startup shortcut automation (`GoogleUnlimited.lnk`). Zero reliance on legacy script hosts.
   - **macOS**: Native user `launchd` LaunchAgent service management.

@@ -32,9 +32,13 @@ Write-Host "`nTest Set 1: Issue #11 Resource Optimization & Sweep Tuning" -Foreg
 
 $scriptContent = [System.IO.File]::ReadAllText($watchScript)
 
-# Check sweep interval constant is 900 seconds (15 minutes)
-$hasSweepConst = $scriptContent -match '\$script:SWEEP_INTERVAL_SECS\s*=\s*900'
+# The sweep runs on a nominal 15-minute interval. The live interval is
+# derived from a base constant plus a random jitter, so the sweep is not
+# perfectly periodic.
+$hasSweepConst = ($scriptContent -match '\$script:SWEEP_BASE_SECS\s*=\s*900') -or ($scriptContent -match '\$script:SWEEP_INTERVAL_SECS\s*=\s*900')
+$hasSweepJitter = $scriptContent -match '\$script:SWEEP_INTERVAL_SECS\s*=\s*\$script:SWEEP_BASE_SECS'
 Assert-Condition "Sweep interval is configured to 900 seconds (15 minutes)" $hasSweepConst
+Assert-Condition "Sweep interval applies a jitter to the base interval" $hasSweepJitter
 
 # Check safety sweep filters out duplicates before logging
 $hasSweepDuplicateCheck = $scriptContent -match 'Where-Object\s*\{\s*-not\s*\(Test-IsDuplicateUpload\s*\$_\.FullName\)\s*\}'
