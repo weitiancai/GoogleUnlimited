@@ -20,17 +20,29 @@ gotohp.config
 *.bak
 watcher_state.json
 watcher_state.json.tmp
+monitor_state.json
 nul
 
 # Credentials-adjacent local state (contains account token / device fingerprint)
 gotohp.config*
 identity.profile
 
+# Local DB credentials for collect.py (contains the MySQL password)
+collect.local.json
+media-pipeline/config.json
+
+# Python bytecode cache
+__pycache__/
+*.pyc
+
 # Upload session journal of the custom upload engine (runtime state)
 upload-journal.json
 
 # Local Backup Archives (DO NOT COMMIT)
 backups/
+
+# Per-batch segment manifests produced by auto_upload.md (runtime state)
+manifests/
 
 # OS Metadata
 Thumbs.db

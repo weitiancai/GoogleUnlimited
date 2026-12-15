@@ -1,17 +1,52 @@
 import pymysql
 import os
+import json
 import mysql.connector
 import sys
 
 # 统一数据库配置：connect_timeout 避免卡死
-DB_CONFIG = {
-    'user': 'root',
-    'password': 'Wm123456',
-    'host': '124.70.184.102',
-    'port': 3306,
-    'database': 'collect',
-    'connect_timeout': 8,  # 8 秒连不上就报错，不再静默等待
-}
+#
+# 凭据不再写在代码里。解析优先级：环境变量 > collect.local.json（不入库）> 默认值。
+#   环境变量：MEDIA_DB_USER / MEDIA_DB_PASS / MEDIA_DB_HOST / MEDIA_DB_PORT / MEDIA_DB_NAME
+#   本地文件：与本脚本同目录的 collect.local.json，形如
+#             {"user": "root", "password": "xxx", "host": "1.2.3.4", "port": 3306, "database": "collect"}
+def load_db_config():
+    cfg = {
+        'user': 'root',
+        'password': '',
+        'host': '124.70.184.102',
+        'port': 3306,
+        'database': 'collect',
+        'connect_timeout': 8,  # 8 秒连不上就报错，不再静默等待
+    }
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'collect.local.json')
+    if os.path.exists(local):
+        try:
+            with open(local, encoding='utf-8') as f:
+                cfg.update(json.load(f))
+        except Exception as exc:
+            print(f'[WARN] collect.local.json 解析失败，沿用默认配置: {exc}')
+    env_map = {
+        'user': 'MEDIA_DB_USER',
+        'password': 'MEDIA_DB_PASS',
+        'host': 'MEDIA_DB_HOST',
+        'database': 'MEDIA_DB_NAME',
+    }
+    for key, var in env_map.items():
+        val = os.environ.get(var)
+        if val:
+            cfg[key] = val
+    port = os.environ.get('MEDIA_DB_PORT')
+    if port:
+        try:
+            cfg['port'] = int(port)
+        except ValueError:
+            print(f'[WARN] MEDIA_DB_PORT 不是整数，沿用默认值: {port}')
+    if not cfg.get('password'):
+        print('[WARN] 未配置数据库口令：请设置 MEDIA_DB_PASS 或填写 collect.local.json')
+    return cfg
+
+DB_CONFIG = load_db_config()
 
 def insert(value):
     db = pymysql.connect(host=DB_CONFIG['host'], user=DB_CONFIG['user'],
@@ -118,14 +153,17 @@ def get_all_path(open_file_path):
             print(com_path + "乃是一个文件夹")
             get_all_path(com_path)
     insert_batch(file_list)
-while(1):
-    try:
-        file_path = input("\n请输入文件夹路径（Ctrl+C 退出）：")
-    except (KeyboardInterrupt, EOFError):
-        print('\n已退出')
-        sys.exit(0)
-    if not os.path.isdir(file_path):
-        print(f'路径不存在或不是文件夹：{file_path}')
-        continue
-    get_all_path(file_path)
+
+# 交互循环只在直接运行时启动；被 import 时（比如取 DB_CONFIG 做核对）不会进入循环
+if __name__ == '__main__':
+    while(1):
+        try:
+            file_path = input("\n请输入文件夹路径（Ctrl+C 退出）：")
+        except (KeyboardInterrupt, EOFError):
+            print('\n已退出')
+            sys.exit(0)
+        if not os.path.isdir(file_path):
+            print(f'路径不存在或不是文件夹：{file_path}')
+            continue
+        get_all_path(file_path)
 

@@ -36,8 +36,9 @@
 |---|---|
 | PY | `C:\Python312\python.exe` |
 | COLLECT | `C:\Users\17119\GoogleUnlimited\collect.py` |
+| COLLECT 凭据 | `C:\Users\17119\GoogleUnlimited\collect.local.json`（**不入库**，见 §4.0） |
 | SPLIT（默认） | `C:\Users\17119\GoogleUnlimited\mp4split\split_folder.py` |
-| SPLIT（多格式后备） | `C:\Users\17119\software\media-pipeline\split\split_folder.py` |
+| SPLIT（多格式后备） | `C:\Users\17119\GoogleUnlimited\media-pipeline\split\split_folder.py`（随仓库分发；现役安装副本在 `C:\Users\17119\software\media-pipeline\split\`） |
 | WATCH_DIRS | `C:\Users\17119\GoogleUnlimited\watch_dirs.txt` |
 | WATCH_STATE | `C:\Users\17119\GoogleUnlimited\watcher_state.json` |
 | WATCHER 启动 | `C:\Users\17119\GoogleUnlimited\GoogleUnlimited.bat silent` |
@@ -45,7 +46,25 @@
 | 上传结果台账 | `C:\Users\17119\GoogleUnlimited\gphotos.db` → 表 `uploads` |
 | 实时上传进度 | `%TEMP%\gotohp-progress-*.json`（每个上传进程一个，用完即删） |
 
-**两版 split 的差别**：默认版只认 `.mp4`；后备版支持 `mp4/mkv/avi/wmv/mov/ts/mpg`，参数（目录、大小、`--recursive`、`--dry-run`、`--keep-source`）完全一致。Step 2 会先探测扩展名再选。
+**两版 split 的差别**：默认版只认 `.mp4`；后备版支持 `mp4/mkv/avi/wmv/mov/ts/mpg`，参数（目录、大小、`--recursive`、`--dry-run`、`--keep-source`）完全一致。Step 2 会先探测扩展名再选。**后备版是自包含的一对**：`split_folder.py` 会从自己所在目录 `import mp4split`，所以 `media-pipeline\split\` 下的 `split_folder.py` 和 `mp4split.py` 必须一起用。
+
+### 1.0 凭据从哪来（重要）
+
+`collect.py` 的数据库口令**不在代码里**，解析优先级：**环境变量 > `collect.local.json` > 默认值**。
+
+| 变量 | 对应字段 |
+|---|---|
+| `MEDIA_DB_USER` / `MEDIA_DB_PASS` | user / password |
+| `MEDIA_DB_HOST` / `MEDIA_DB_PORT` / `MEDIA_DB_NAME` | host / port / database |
+
+`collect.local.json` 放在 `collect.py` 同目录，已在 `.gitignore` 里：
+
+```json
+{ "user": "root", "password": "改成你的口令", "host": "1.2.3.4", "port": 3306, "database": "collect" }
+```
+
+> 这个仓库是**公开的**。口令一旦进 git 就等于公开——`git log -S` 能翻出来，raw.githubusercontent.com 无需登录就能取到。所以口令只放本地文件或环境变量，**永远不要写进被跟踪的源码或文档**。
+
 
 **关于 `job_watch.log`**：它只是**交互模式**下控制台输出的重定向文件。`Write-Log()`（`WatchAndUpload.ps1:1231`）真正写的是 **SQLite `gphotos.db` 的 `logs` 表**，外加 `Write-Host`。silent 后台模式下没有控制台，所以 **`job_watch.log` 不会更新，这是正常现象，不是故障**。查日志一律用 `GoogleUnlimited.bat logs` 或直接查 SQLite。
 
@@ -199,24 +218,35 @@ C:\...\AVOP-260-U\AVOP-260-U.mp4
 
 ### 4.3 必须知道的四个事实（来自源码，实测）
 
-- **递归扫描，但把目录里所有文件都插库**，不只视频——`.torrent`、`.jpg` 也会进 `menu` 表。源目录里如果是混合下载目录，先提醒用户；要精准过滤就换 `media-pipeline\collector.py`（仅影片扩展名 + 幂等去重）。
+- **递归扫描，但把目录里所有文件都插库**，不只视频——`.torrent`、`.jpg` 也会进 `menu` 表。源目录里如果是混合下载目录，先提醒用户；要精准过滤就换 `media-pipeline\collector.py`（仅影片扩展名 + 幂等去重，随仓库分发于 `media-pipeline\collector.py`）。
 - **没有去重**：同一个目录跑两次会插两遍。所以本流程对同一目录只跑一次；重跑前先确认。
+- **`path` 列存的是文件的所在目录**，不是文件全路径。查账本要用 `WHERE path LIKE '<源目录>%'`（`=` 查不到）。同一台机器的 id 是递增的，但**多个采集端共用一张表**（见过 `/Users/weimeng/...` 的 Mac 行混在 Windows 的 id 序列里），所以按 id 区间清理时务必逐行核对 `path`。
 - **写库失败不会中断**：连不上库时只打印 `✗ 连不上数据库 ...` 和排查建议，进程照常继续。看到这句就把原始报错贴给用户，由用户决定是否继续（后续切分/上传不依赖数据库也能走通）。
 - **BOM 失败的那一次不算跑过**：它只打印"路径不存在"就直接 `continue`，不会插入任何行。所以修好编码重跑是安全的，不会重复插库。
 
 ### 4.4 可选核对（只读）
 
+`collect.py` 有 `if __name__ == '__main__':` 守卫，被 import 时不会进入交互循环，所以可以直接 `from collect import DB_CONFIG` 取配置——口令不落在命令里：
+
 ```powershell
 @'
-import pymysql
-c = pymysql.connect(host="124.70.184.102", port=3306, user="root",
-                     password="Wm123456", database="collect",
+import sys, pymysql
+sys.path.insert(0, r"C:\Users\17119\GoogleUnlimited")
+from collect import DB_CONFIG
+c = pymysql.connect(host=DB_CONFIG["host"], port=int(DB_CONFIG.get("port",3306)),
+                     user=DB_CONFIG["user"], password=DB_CONFIG.get("password",""),
+                     database=DB_CONFIG.get("database","collect"),
                      connect_timeout=8, charset="utf8mb4")
 cur = c.cursor()
-cur.execute("SELECT COUNT(*) FROM menu WHERE path=%s", (r"<SRC>",))
+prefix = r"<SRC>"
+# MySQL 的 LIKE 把反斜杠当转义符，Windows 路径必须先把 \ 写成 \\
+cur.execute("SELECT COUNT(*) FROM menu WHERE path LIKE %s", (prefix.replace("\\", "\\\\") + "%",))
 print("本目录已登记行数:", cur.fetchone()[0])
+c.close()
 '@ | & 'C:\Python312\python.exe' -
 ```
+
+> `menu.path` 存的是文件的**所在目录**（`os.path.dirname`），不是文件全路径，所以要按前缀查。而且 **MySQL 的 `LIKE` 把反斜杠当转义符**——`LIKE 'C:\Users\...\%'` 里的 `\%` 是"字面量百分号"，不是通配符，结果恒为 0。必须先把路径里的 `\` 写成 `\\` 再拼 `%`（上面的写法），或者改用 `LEFT(path, LEN(prefix)) = prefix`。这是本节早先版本的两个 bug，已修。
 
 ---
 
@@ -447,6 +477,7 @@ print("本批次已上传完成: %d" % n)
 | `.mp4split_tmp` 目录残留 | 上次异常中断 | 确认里面无有用文件后删除该目录再重跑 |
 | **监控目录里的片段数量悄悄变少** | 原件已被删除（铁律 4），片段再丢=永久损失。实测踩到：100 段移入后变 95 段，丢的 5 段不在磁盘、不在回收站、无任何日志（watcher / SQLite / journal 都没有），watcher 与 gotohp 引擎代码里都没有删媒体文件的路径 | ① 立刻跑 §5.4 核对脚本，定位丢了哪几个 ② 对照 SQLite `logs`：**没有 SUCCESS 记录却消失**=上传前就被删；有 SUCCESS 记录却消失=上传后被删 ③ 检查 `gotohp.config` 的 `delete_from_host`（为 true 时引擎会删本地副本）④ 检查 360 / 清理类常驻进程 ⑤ 要坐实执行者需**管理员**权限读 USN 日志：`fsutil usn readjournal C: csv`（非管理员报 `Error 5: Access is denied`） |
 | 片段没上传就被删，且查不到执行者 | 同上，可能是文件过滤器 / 清理工具在扫描目录后清理 | 兜底：下批改用 `--keep-source`（§9），原件不删，片段丢了还能从原件重切 |
+| **公开仓库里出现明文口令** | 本仓库是公开的，git 历史里的口令任何人可读（`raw.githubusercontent.com/<repo>/<branch>/<file>` 免登录） | ①**立刻改口令** ②云安全组把 3306 限制到本机 IP，别对 0.0.0.0 开放 ③用 `git filter-repo` 清历史再强推 ④之后凭据只走环境变量或 gitignore 的本地文件（§1.0）。**改口令比清历史更急**：历史清掉了，旧口令仍然有效 |
 
 ---
 
@@ -467,7 +498,7 @@ print("本批次已上传完成: %d" % n)
 # PowerShell: 见 §4.1
 ```
 
-上传完成后若要清理本地已上传副本（释放空间），用 `C:\Users\17119\software\media-pipeline\tools\purge_uploaded.py`（先跑无参预览，再 `--yes --empty-bin`），**不要手删监控目录里的文件**。
+上传完成后若要清理本地已上传副本（释放空间），用 `media-pipeline\tools\purge_uploaded.py`（随仓库分发；现役安装副本在 `C:\Users\17119\software\media-pipeline\tools\`），先跑无参预览，再 `--yes --empty-bin`，**不要手删监控目录里的文件**。
 
 ---
 
@@ -495,6 +526,19 @@ print("本批次已上传完成: %d" % n)
 ---
 
 ## 12. 修订记录
+
+### v2.2 · 2026-12-15 下午（凭据外置）
+
+提交到公开仓库时发现：`collect.py` 和本文件都写着 MySQL 的**明文口令**，且已随 `origin/main` 推送。`https://raw.githubusercontent.com/weitiancai/GoogleUnlimited/main/collect.py` **无需登录即可取到**——等于口令已公开。
+
+| # | 处理 |
+|---|---|
+| 1 | `collect.py` 的 `DB_CONFIG` 改为运行时解析：**环境变量（`MEDIA_DB_*`）> `collect.local.json` > 默认值**，代码里不再有口令。新增 §1.0 说明凭据来源 |
+| 2 | 新增 `collect.local.json`（**已 gitignore**），本机凭据照常生效，实测连库正常 |
+| 3 | 本文件 §4.4 的核对命令不再硬编码口令，改为 `from collect import DB_CONFIG`（`collect.py` 加了 `__main__` 守卫，import 不会进交互循环） |
+| 4 | **修掉 §4.4 一直失效的查询**：`menu.path` 存的是所在目录而非文件全路径，且 MySQL `LIKE` 把 `\` 当转义符——原写法 `WHERE path=%s` 恒返回 0。改为转义反斜杠的前缀 `LIKE`，实测返回 16 |
+| 5 | §1 路径表补上 `media-pipeline\split\` 后备 split（随仓库分发），并注明它和 `mp4split.py` 必须成对使用 |
+| 6 | **未解决**：口令仍在 git 历史里（`f3919ff` 的 collect.py、`5cc4080` 的本文件）。必须①改 MySQL 口令 ②云安全组限制 3306 只放行本机 IP ③用 `git filter-repo` 清历史后强推。详见 §8「凭据泄露」行 |
 
 ### v2.1 · 2026-12-15 晚（片段丢失复盘）
 
