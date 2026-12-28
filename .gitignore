@@ -57,3 +57,14 @@ $RECYCLE.BIN/
 # Manual sync artifacts
 sync_failures.txt
 __pycache__/
+
+# Per-file upload locks (runtime state)
+.upload_locks/
+
+# 本机运行时/临时产物（不进仓库）
+.watcher.pid
+.workbuddy/
+*.pre-custom
+*.db.bak*
+rsa-signature-demo.html
+gotohp-cli-macos-universal

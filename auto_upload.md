@@ -35,8 +35,8 @@
 | 名称 | 路径 |
 |---|---|
 | PY | `C:\Python312\python.exe` |
-| COLLECT | `C:\Users\17119\GoogleUnlimited\collect.py` |
-| COLLECT 凭据 | `C:\Users\17119\GoogleUnlimited\collect.local.json`（**不入库**，见 §4.0） |
+| COLLECT | `C:\Users\17119\GoogleUnlimited\collect-javcurl.py`（**现行**，对齐 javCurl_ai 口径）；`collect.py`（旧版，兼容保留） |
+| COLLECT 凭据 | `MEDIA_DB_CONFIG` 指向的 `db_config.json`（**现行**）；`collect.local.json`（**不入库**，见 §1.0） |
 | SPLIT（默认） | `C:\Users\17119\GoogleUnlimited\mp4split\split_folder.py` |
 | SPLIT（多格式后备） | `C:\Users\17119\GoogleUnlimited\media-pipeline\split\split_folder.py`（随仓库分发；现役安装副本在 `C:\Users\17119\software\media-pipeline\split\`） |
 | WATCH_DIRS | `C:\Users\17119\GoogleUnlimited\watch_dirs.txt` |
@@ -50,12 +50,13 @@
 
 ### 1.0 凭据从哪来（重要）
 
-`collect.py` 的数据库口令**不在代码里**，解析优先级：**环境变量 > `collect.local.json` > 默认值**。
+登记脚本的数据库口令**不在代码里**，解析优先级：**环境变量 > `MEDIA_DB_CONFIG` 指向的配置文件 > `collect.local.json` > 默认值**。
 
 | 变量 | 对应字段 |
 |---|---|
 | `MEDIA_DB_USER` / `MEDIA_DB_PASS` | user / password |
 | `MEDIA_DB_HOST` / `MEDIA_DB_PORT` / `MEDIA_DB_NAME` | host / port / database |
+| `MEDIA_DB_CONFIG` | 整个 JSON 配置文件的路径（推荐指向 `javCurl_ai\db_config.json`） |
 
 `collect.local.json` 放在 `collect.py` 同目录，已在 `.gitignore` 里：
 
@@ -64,6 +65,9 @@
 ```
 
 > 这个仓库是**公开的**。口令一旦进 git 就等于公开——`git log -S` 能翻出来，raw.githubusercontent.com 无需登录就能取到。所以口令只放本地文件或环境变量，**永远不要写进被跟踪的源码或文档**。
+
+> **口令会轮换**：服务端轮换口令后，本地留的旧口令会报 `1045 Access denied for user 'root'@'<你的出口IP>'`。
+> **报错里那个 IP 是 MySQL 服务端看到的「客户端来源地址」，不是服务器地址，也不是谁提供的配置**——家宽/拨号出口 IP 会变，同一台机器两次报错里的 IP 可以完全不同。**看到这个 IP 不要去改配置里的 host**，要查的是口令（见 `MEDIA_DB_CONFIG`）。
 
 
 **关于 `job_watch.log`**：它只是**交互模式**下控制台输出的重定向文件。`Write-Log()`（`WatchAndUpload.ps1:1231`）真正写的是 **SQLite `gphotos.db` 的 `logs` 表**，外加 `Write-Host`。silent 后台模式下没有控制台，所以 **`job_watch.log` 不会更新，这是正常现象，不是故障**。查日志一律用 `GoogleUnlimited.bat logs` 或直接查 SQLite。
@@ -168,11 +172,46 @@ Get-Content 'C:\Users\17119\GoogleUnlimited\watcher_state.json' -Encoding UTF8 -
 
 ---
 
-## 4. Step 1：collect.py 登记入库
+## 4. Step 1：登记入库（collect-javcurl.py）
 
-`collect.py` 是交互式死循环（`while(1): input(...)`），脚本调用必须用**管道送路径 + EOF 自动退出**，并强制 UTF-8 读 stdin（否则中文路径在 cmd 默认 936 码页下会乱）。
+### 4.0 为什么换成 collect-javcurl.py（口径对齐 javCurl_ai）
 
-### 4.1 ⚠️ BOM 陷阱（本机必踩）
+跨机去重账本是远端 MySQL 的 `collect.menu` 表。`javCurl_ai`（meet-before）那套服务端读写的就是同一张表，
+但比旧 `collect.py` 多了两列、多了番号归一化：
+
+| 列 | 含义 | 旧 collect.py | collect-javcurl.py |
+|---|---|---|---|
+| `title` / `size` / `time` / `path` / `tag` | 原名 / 显示体积 / mtime / 所在目录 / 标签 | ✅ | ✅ |
+| `f_size` | 文件字节数（数值） | ❌ | ✅ |
+| `code_norm` | 归一化番号（`BDST-131.mp4` → `bdst131`） | ❌ | ✅ |
+
+`code_norm` 才是**去重的实际依据**——服务端只按它查重（`MenuRepository.findByCodes`），
+规则见 `javCurl_ai` 的 `util\CodeNormalizer.java`（紧缩 + 小写：`@` 后半段优先 → FC2 → 日期型番号 → 标准番号 → 去分隔符）。
+`collect-javcurl.py` 是它的 Python 等价实现，可与服务端 `/api/crawler/check/batch` 逐条对拍验证。
+
+> `javCurl_ai` 仓库里**没有** collect.py——它的 README 明写「⑤ 你下载种子 → 你自己的入库脚本写入 menu 表」。
+> `collect-javcurl.py` 就是那个「自己的入库脚本」，只是按 javCurl_ai 的口径实现，保证两端对同一张表的理解一致。
+
+登记**直连同一个 MySQL** 写 `menu`，不依赖 javCurl_ai 服务端在跑；服务端只当交叉验证口（只读）。
+
+### 4.1 用法
+
+路径**作为命令行参数**传入，新脚本不再从 stdin 读路径：
+
+```bash
+python3 collect-javcurl.py "<SRC>"                # 登记
+python3 collect-javcurl.py "<SRC>" --dry-run      # 只查重、只打印，不写库
+python3 collect-javcurl.py "<SRC>" --all-files    # 连封面图等非影片文件一起登记
+```
+
+```powershell
+$env:PYTHONUTF8 = '1'
+& 'C:\Python312\python.exe' 'C:\Users\17119\GoogleUnlimited\collect-javcurl.py' '<SRC>'
+```
+
+### 4.2 ⚠️ BOM 陷阱（仅旧版 collect.py）
+
+新脚本走 argv，PowerShell 管道的 BOM 进不了业务字符串，这一步不再踩坑。旧版 `collect.py` 从 stdin 读路径，仍然会踩：
 
 **PowerShell 7.6 的 `$OutputEncoding` 是带 BOM 的 UTF-8**，直接 `$src | python collect.py` 时，原生管道写给子进程 stdin 的首 3 字节是 `EF BB BF`，Python 读到的路径会变成 `\ufeffC:\Users\...`，于是报：
 
@@ -202,29 +241,32 @@ sys.exit(p.returncode)
 
 > 注意：`@'...'@ | & $py -` 这种"用管道喂 Python 源码"是**安全**的——Python 的分词器会自动剥掉源码开头的 BOM。而喂**数据**给 Python 时不会剥，所以 BOM 会进到业务字符串里。区别就在这。
 
-### 4.2 期望输出
+### 4.3 期望输出
 
-每个子目录一次批量插入，各打印一行 `✓ 成功插入 N 条数据`：
+一次批量插入，打印一行 `✓ 成功插入 N 条数据`：
 
 ```
-请输入文件夹路径（Ctrl+C 退出）：C:\...\AVOP-260-U乃是一个文件夹
-C:\...\AVOP-260-U\809BF59FB8CE62DFB60F6C92D6A2A860EF564FB6.torrent
-C:\...\AVOP-260-U\AVOP-260-U.mp4
+目标库: 124.70.184.102:3306/collect  用户=root
+待登记 2 个文件（源目录 /Users/weimeng/Movies/AVOP-260-U）
 ✓ 成功插入 2 条数据
-...
-请输入文件夹路径（Ctrl+C 退出）：
-已退出
 ```
 
-### 4.3 必须知道的四个事实（来自源码，实测）
+同名同目录已登记过时先打印 `同名同目录已入库，跳过 N 个`，再插入剩下的——**重跑同一目录是安全的**。
 
-- **递归扫描，但把目录里所有文件都插库**，不只视频——`.torrent`、`.jpg` 也会进 `menu` 表。源目录里如果是混合下载目录，先提醒用户；要精准过滤就换 `media-pipeline\collector.py`（仅影片扩展名 + 幂等去重，随仓库分发于 `media-pipeline\collector.py`）。
-- **没有去重**：同一个目录跑两次会插两遍。所以本流程对同一目录只跑一次；重跑前先确认。
+### 4.4 必须知道的五个事实（来自源码，实测）
+
+- **只登记影片**：默认只收 `.mp4/.mkv/.avi/.wmv/.mov/.rmvb/.ts/.m4v/.flv/.iso/.mpg/.mpeg/.webm`，
+  同目录的封面图、字幕、`.torrent` 会跳过并打印 `跳过非影片文件 N 个`（要一并登记加 `--all-files`）。
+  旧版 `collect.py` 是"目录里所有文件都插库"，口径比这张表宽松，容易污染去重账本。
+- **同名同目录才跳过（文件级）**：插入前按 `title` + `path` 查 `menu`，已登记过的跳过。所以同一目录**重跑安全**，不会插第二遍。
+  番号相同但文件名不同的（`BDST-131.mp4` 与 `bdst131.mp4`）**会各占一行**——这是刻意的：既有历史数据里同番号就有多行
+  （`pppd-682-C.mp4` / `pppd-682-C（1）.mp4` / `pppd-682-C（11）.mp4` 三行同番号），说明 `menu` 是**文件级**记录，
+  `code_norm` 只是给服务端按番号查重用的辅助列。
 - **`path` 列存的是文件的所在目录**，不是文件全路径。查账本要用 `WHERE path LIKE '<源目录>%'`（`=` 查不到）。同一台机器的 id 是递增的，但**多个采集端共用一张表**（见过 `/Users/weimeng/...` 的 Mac 行混在 Windows 的 id 序列里），所以按 id 区间清理时务必逐行核对 `path`。
-- **写库失败不会中断**：连不上库时只打印 `✗ 连不上数据库 ...` 和排查建议，进程照常继续。看到这句就把原始报错贴给用户，由用户决定是否继续（后续切分/上传不依赖数据库也能走通）。
-- **BOM 失败的那一次不算跑过**：它只打印"路径不存在"就直接 `continue`，不会插入任何行。所以修好编码重跑是安全的，不会重复插库。
+- **写库失败不阻断流程**：连不上库时打印 `✗ 连不上数据库 ...` 和排查建议，退出码非 0，由调用方决定是否继续（后续切分/上传不依赖数据库也能走通）。
+- **`1045 Access denied` 里那个 IP 是客户端出口地址**，不是服务器地址，也不是谁给的配置——出口 IP 会变，两次报错里的 IP 可以完全不同（实测同一台机器先报 `root'@'180.178.252.186`，几分钟后再报 `root'@'115.206.170.228'`）。**要改的是口令，不是 host**：用 `MEDIA_DB_CONFIG` 指向最新的 `db_config.json` 即可。
 
-### 4.4 可选核对（只读）
+### 4.5 可选核对（只读）
 
 `collect.py` 有 `if __name__ == '__main__':` 守卫，被 import 时不会进入交互循环，所以可以直接 `from collect import DB_CONFIG` 取配置——口令不落在命令里：
 
@@ -428,8 +470,9 @@ for r in con.execute("SELECT timestamp, level, message FROM logs ORDER BY id DES
 
 | 检查 | 命令 | 期望 |
 |---|---|---|
-| Step 1 | collect.py 输出 | 每个子目录一行 `✓ 成功插入 N 条数据`（或已告知写库失败） |
+| Step 1 | 登记脚本输出 | 一行 `✓ 成功插入 N 条数据`（或已告知写库失败） |
 | Step 1 | BOM 检查 | 输出里**不能**出现 `路径不存在或不是文件夹` |
+| Step 1 | 去重核对 | `menu` 里该番号的行数 = 1（`code_norm` 去重，重跑不重复插） |
 | Step 2 | §5.3 核对脚本 | 片段数 = 预期段数；`未切/残留原件` = 0；无 `.mp4split_tmp` |
 | Step 2 | 切分输出 | 8/8 成功、`失败 0`、各文件总时长偏差 ≤3% |
 | Step 2 | §5.4 台账 | `manifests\<批次名>.csv` 生成，行数 = 片段数 |
@@ -459,10 +502,12 @@ print("本批次已上传完成: %d" % n)
 
 | 现象 | 原因 | 处置 |
 |---|---|---|
-| `collect.py` 报 `路径不存在或不是文件夹`（路径看着完全正确） | **PowerShell 管道 BOM**，路径前多了 `\ufeff` | 换 §4.1 的 Python subprocess 写法；bash 下用 `printf` 即可 |
-| `collect.py` 中文路径乱码/找不到目录 | stdin 编码非 UTF-8 | 加 `PYTHONUTF8=1`（§4.1） |
-| `collect.py` 卡在 `请输入文件夹路径` | 没用管道喂路径，或路径含空格被拆 | 整段复制 §4.1 命令；路径用双引号 |
+| `collect.py` 报 `路径不存在或不是文件夹`（路径看着完全正确） | **PowerShell 管道 BOM**，路径前多了 `\ufeff` | 换 §4.2 的 Python subprocess 写法；bash 下用 `printf` 即可 |
+| `collect.py` 中文路径乱码/找不到目录 | stdin 编码非 UTF-8 | 加 `PYTHONUTF8=1`（§4.2） |
+| `collect.py` 卡在 `请输入文件夹路径` | 没用管道喂路径，或路径含空格被拆 | 整段复制 §4.2 命令；路径用双引号 |
 | `✗ 连不上数据库` | 云 MySQL 3306 不通 / 安全组 | 照脚本内的 4 条建议排查；可先跳过登记继续后续步骤，下次补采 |
+| `1045 Access denied for user 'root'@'<某个IP>'` | **口令过期**，不是 IP 白名单问题——报错里的 IP 是客户端出口地址，会变 | 用 `MEDIA_DB_CONFIG` 指向最新的 `db_config.json`；不要去改 host |
+| `collect-javcurl.py` 报 `缺少依赖 pymysql` | 解释器没装 pymysql | `python3 -m pip install pymysql` |
 | `collect.py` 报 `No module named 'mysql'` | 解释器不是 `C:\Python312` 或装了空壳 `mysql` 包 | 用 `C:\Python312\python.exe`；缺包装 `mysql-connector-python` / `pymysql` |
 | split 报 `不是有效文件夹` | 路径带引号被当字面量或拖尾空格 | 传参时不要包含外层引号；用 `--recursive` 覆盖子目录 |
 | split 显示 `完成：N 段` 但 `未切/残留原件`>0 | 文件小于目标或源不是有效视频 | 正常保留；逐个汇报给用户 |
@@ -495,7 +540,7 @@ print("本批次已上传完成: %d" % n)
 
 # 只登记、不切分
 # bash: printf '%s\n' "<SRC>" | PYTHONUTF8=1 C:/Python312/python.exe collect.py
-# PowerShell: 见 §4.1
+# PowerShell: 见 §4.2
 ```
 
 上传完成后若要清理本地已上传副本（释放空间），用 `media-pipeline\tools\purge_uploaded.py`（随仓库分发；现役安装副本在 `C:\Users\17119\software\media-pipeline\tools\`），先跑无参预览，再 `--yes --empty-bin`，**不要手删监控目录里的文件**。
@@ -540,7 +585,7 @@ print("本批次已上传完成: %d" % n)
 | 取文件大小 | `stat -c%s` | **`stat -f%z`**（BSD 语法） |
 | 进程锁 | 无需 | **没有 `flock`**，要互斥用 `mkdir` 原子锁 |
 | 路径分隔 / 裁剪 | `\` / `rstrip('\')` | `/` / **`rstrip('/\\')`** |
-| 给脚本喂路径的 BOM 陷阱 | 有（§4.1） | **没有**，bash 管道用 `printf` 即可 |
+| 给脚本喂路径的 BOM 陷阱 | 有（§4.2） | **没有**，bash 管道用 `printf` 即可 |
 | 上传代理 | 系统代理 | **必须走 `http://127.0.0.1:7897`** |
 
 ### 12.2 坑 1：Phase 2 与 sweep 会把同一个文件上传两次
@@ -554,13 +599,35 @@ print("本批次已上传完成: %d" % n)
 
 `is_uploaded()` 只知道**已经传完**的文件。正在传的文件在 `uploads` 表里还没有记录，于是 sweep 分支会把它当成漏网文件再传一遍。后果：**同一份内容进相册两次**，代理带宽被两个进程平分。
 
-**处置**：`google-unlimited.sh` 已加 in-flight 去重（`upload_in_flight()`），比对在跑的 gotohp 进程命令行里是否含该路径，命中就记一条 `Upload already in flight, skipping duplicate` 并跳过。改完**必须重启 watcher**才生效（§3.3）。
+**处置**：分两层，两层都要。
 
-验证——同一时刻只应有一个上传进程：
+**① 进程扫描（`upload_in_flight()`）**：比对在跑的 gotohp 进程命令行里是否含该路径，命中就记一条 `Upload already in flight, skipping duplicate` 并跳过。
+
+**② 原子锁（`claim_upload_slot()` / `release_upload_slot()`）**：**光靠 ① 挡不住**——两条分支可能在**同一秒**到达同一个文件，双双看到「没有上传在跑」，然后各起一个进程。实测抓到过：两个 gotohp 进程的启动时间戳完全相同（`22:09:26`），同一文件传了两遍。
+
+原子锁用 `mkdir` 实现（目录创建是原子操作），按路径哈希建锁目录：
+
+- `mkdir` 成功 → 拿到上传权，继续
+- `mkdir` 失败 → 另一条分支已拿到，跳过，记 `Upload slot taken by another branch, skipping`
+- 锁里记录调用方 shell 的 PID；该 shell 随 `invoke_upload` 返回而退出，所以被 kill 留下的**残留锁会被下一轮自动识别为 stale 并回收**（`kill -0` 判活）
+- 锁目录 `.upload_locks/`，已加进 `.gitignore`
+
+改完**必须重启 watcher**才生效（§3.3）。
+
+验证——同一时刻只应有一个上传进程，且锁目录里最多一个锁：
 
 ```bash
-pgrep -f "gotohp-cli-custom upload" | wc -l     # 期望 1
+pgrep -f "gotohp-cli-custom upload" | wc -l          # 期望 1
+ls -1 .upload_locks/ | wc -l                         # 期望 ≤ 1
 ```
+
+**历史影响排查**：修好之前传过的文件，有一部分在相册里留下了重复副本。本机统计（按批次台账过滤文件名，文件名在本批内唯一）：
+
+```bash
+sqlite3 gphotos.db "SELECT message FROM logs WHERE level='OK' AND message LIKE 'SUCCESS | %';"
+```
+
+2026-12-16 那批 147 个已传文件里 129 个传了两遍，上一批 13 个——共 142 次重复上传。**服务端是否真的存了两份取决于 gotohp 自身的查重行为**，本机无法确认，需要在相册里抽查。
 
 ### 12.3 坑 2：`--keep-source` 与 §5.4 台账脚本冲突
 
@@ -634,7 +701,7 @@ Phase 1 是全量扫描 11,000+ 个文件并逐个判定。判定函数 `is_medi
 - **代理**：上传必须走 `GU_PROXY`（默认 `http://127.0.0.1:7897`，Clash Verge mixed-port）。`gu.sh` 会导出 `HTTP_PROXY`/`HTTPS_PROXY`，手工跑脚本时记得自己 export。
 - **`watch_dirs.txt` 里的 `$HOME`**：脚本内部会展开，但用 `os.path.expanduser` 读的时候同样要展开。
 - **路径裁剪**：§6.2 的移动脚本 Windows 版写的是 `src.rstrip('\\')`，macOS 要写 `rstrip('/\\')`。
-- **喂路径给 collect.py**：bash 下用 `printf '%s\n' "<SRC>" | PYTHONUTF8=1 python3 collect.py`。bash 管道没有 BOM，§4.1 那个坑在 macOS 上不存在。
+- **喂路径给 collect.py**：bash 下用 `printf '%s\n' "<SRC>" | PYTHONUTF8=1 python3 collect.py`。bash 管道没有 BOM，§4.2 那个坑在 macOS 上不存在。
 - **磁盘余量**：`--keep-source` 时峰值 = 片段总量 + 原件总量（两者并存）。本批实测 32.21 GB 源 → 64 GB 峰值，需要 ≥ 80 GB 可用。
 
 ### 12.9 本批实测数据（macOS 参考值）
@@ -671,8 +738,8 @@ Phase 1 是全量扫描 11,000+ 个文件并逐个判定。判定函数 `is_medi
 |---|---|
 | 1 | `collect.py` 的 `DB_CONFIG` 改为运行时解析：**环境变量（`MEDIA_DB_*`）> `collect.local.json` > 默认值**，代码里不再有口令。新增 §1.0 说明凭据来源 |
 | 2 | 新增 `collect.local.json`（**已 gitignore**），本机凭据照常生效，实测连库正常 |
-| 3 | 本文件 §4.4 的核对命令不再硬编码口令，改为 `from collect import DB_CONFIG`（`collect.py` 加了 `__main__` 守卫，import 不会进交互循环） |
-| 4 | **修掉 §4.4 一直失效的查询**：`menu.path` 存的是所在目录而非文件全路径，且 MySQL `LIKE` 把 `\` 当转义符——原写法 `WHERE path=%s` 恒返回 0。改为转义反斜杠的前缀 `LIKE`，实测返回 16 |
+| 3 | 本文件 §4.5 的核对命令不再硬编码口令，改为 `from collect import DB_CONFIG`（`collect.py` 加了 `__main__` 守卫，import 不会进交互循环） |
+| 4 | **修掉 §4.5 一直失效的查询**：`menu.path` 存的是所在目录而非文件全路径，且 MySQL `LIKE` 把 `\` 当转义符——原写法 `WHERE path=%s` 恒返回 0。改为转义反斜杠的前缀 `LIKE`，实测返回 16 |
 | 5 | §1 路径表补上 `media-pipeline\split\` 后备 split（随仓库分发），并注明它和 `mp4split.py` 必须成对使用 |
 | 6 | **未解决**：口令仍在 git 历史里（`f3919ff` 的 collect.py、`5cc4080` 的本文件）。必须①改 MySQL 口令 ②云安全组限制 3306 只放行本机 IP ③用 `git filter-repo` 清历史后强推。详见 §8「凭据泄露」行 |
 
@@ -693,7 +760,7 @@ Phase 1 是全量扫描 11,000+ 个文件并逐个判定。判定函数 `is_medi
 
 | # | 问题 | 处理 |
 |---|---|---|
-| 1 | `collect.py` 报"路径不存在"，实际路径正确 | 定位到 **PowerShell `$OutputEncoding` 带 BOM**（首字节 `EF BB BF`），路径前多 `\ufeff`。新增 §4.1 专用写法；§4.3 补充"失败那一次不算跑过" |
+| 1 | `collect.py` 报"路径不存在"，实际路径正确 | 定位到 **PowerShell `$OutputEncoding` 带 BOM**（首字节 `EF BB BF`），路径前多 `\ufeff`。新增 §4.2 专用写法；§4.4 补充"失败那一次不算跑过" |
 | 2 | watcher 进程早已死亡（pid 不存在、状态文件 52 分钟未更新） | §3.3 升级为三判据；补充"上传中 `updated_at` 不更新是正常的" |
 | 3 | `job_watch.log` 一直不更新，误以为上传没日志 | 查明 `Write-Log` 写的是 SQLite `logs` 表，`job_watch.log` 只是交互模式控制台重定向。§1/§6.3/§8 全面改为查 SQLite |
 | 4 | `watcher_state.json` 的 `total`/`queue_remaining` 恒为 0 | 队列只在内存。§6.3 补充说明，验收改看 `current_file` + 进度文件 + `uploads` 表 |
@@ -701,7 +768,7 @@ Phase 1 是全量扫描 11,000+ 个文件并逐个判定。判定函数 `is_medi
 | 6 | 不确定原文件删得干不干净、能不能恢复 | 源码确认默认 `unlink()` **永久删除**，回收站路径只在 `--trash` 时生效。新增铁律 4，§8 加对应条目，§9 加 `--trash` 变体 |
 | 7 | 磁盘要求"2 倍总量"过于保守 | 实际峰值 = 总量 + 最大单文件 + 2 GB（逐个删除）。§3.2 改为按峰值公式校验，并附脚本自身的单文件校验口径 |
 | 8 | 不知道切分要跑多久、能不能等 | 实测 ~250 MB/s，§5.2/§11 给出速率与耗时 |
-| 9 | 期望输出示例只写了"一次插入" | 实际是**每个子目录一次** `✓ 成功插入 N 条数据`，§4.2 修正 |
+| 9 | 期望输出示例只写了"一次插入" | 实际是**每个子目录一次** `✓ 成功插入 N 条数据`，§4.3 修正 |
 | 10 | 分组子目录被拍平 | 用户确认拍平效果满意。§0 写进输入契约，§2 加铁律 5，§6.2 标注"不重建分组子目录" |
 
 ### v1

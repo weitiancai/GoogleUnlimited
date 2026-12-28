@@ -26,6 +26,15 @@ def load_db_config():
                 cfg.update(json.load(f))
         except Exception as exc:
             print(f'[WARN] collect.local.json 解析失败，沿用默认配置: {exc}')
+    # MEDIA_DB_CONFIG 指向的外部配置（推荐指向 javCurl_ai/db_config.json），
+    # 优先级高于 collect.local.json —— 口令轮换时只改一处，不用再复制到本仓库。
+    external = os.environ.get('MEDIA_DB_CONFIG', '').strip()
+    if external and os.path.exists(external):
+        try:
+            with open(external, encoding='utf-8') as f:
+                cfg.update(json.load(f))
+        except Exception as exc:
+            print(f'[WARN] MEDIA_DB_CONFIG 解析失败，沿用上一级配置: {exc}')
     env_map = {
         'user': 'MEDIA_DB_USER',
         'password': 'MEDIA_DB_PASS',

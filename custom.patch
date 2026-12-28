@@ -1,0 +1,1485 @@
+diff --git a/core/api.go b/core/api.go
+index ec79318..f1e18be 100644
+--- a/core/api.go
++++ b/core/api.go
+@@ -97,11 +97,11 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
+ 	}
+ 
+ 	api := &Api{
+-		androidAPIVersion: 28,
+-		model:             "Pixel XL",
+-		make:              "Google",
+-		clientVersionCode: 49029607,
+-		language:          params.Get("lang"),
++		androidAPIVersion: IdentityAndroidAPI(),
++		model:             IdentityModel(),
++		make:              IdentityMake(),
++		clientVersionCode: IdentityClientVersionCode(),
++		language:          IdentityLanguage(params.Get("lang")),
+ 		authData:          strings.TrimSpace(credentials),
+ 		client:            client,
+ 		authResponseCache: map[string]string{
+@@ -110,12 +110,7 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
+ 		},
+ 	}
+ 
+-	api.userAgent = fmt.Sprintf(
+-		"com.google.android.apps.photos/%d (Linux; U; Android 9; %s; %s; Build/PQ2A.190205.001; Cronet/127.0.6510.5) (gzip)",
+-		api.clientVersionCode,
+-		api.language,
+-		api.model,
+-	)
++	api.userAgent = AppUserAgent(api.language)
+ 
+ 	return api, nil
+ }
+@@ -174,7 +169,7 @@ func (a *Api) getAuthToken() (map[string]string, error) {
+ 		"Connection":      "Keep-Alive",
+ 		"Content-Type":    "application/x-www-form-urlencoded",
+ 		"device":          authRequestData.Get("androidId"),
+-		"User-Agent":      "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip",
++		"User-Agent":      IdentityAuthUserAgent(),
+ 	}
+ 
+ 	req, err := http.NewRequest(
+@@ -520,11 +515,11 @@ func (a *Api) CommitUpload(
+ 	var qualityVal int64 = 3
+ 	if a.saver {
+ 		qualityVal = 1
+-		a.model = "Pixel 2"
++		a.model = IdentitySaverModel()
+ 	}
+ 
+ 	if a.useQuota {
+-		a.model = "Pixel 8"
++		a.model = IdentityQuotaModel()
+ 	}
+ 
+ 	unknownInt := int64(46000000)
+@@ -613,8 +608,8 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
+ 		"content-Type":             "application/x-protobuf",
+ 		"user-Agent":               a.userAgent,
+ 		"authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": IdentityClientExtA(),
++		"x-goog-ext-174067345-bin": IdentityClientExtB(),
+ 	}
+ 
+ 	endpoint := a.commitEndpoint
+@@ -717,8 +712,8 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error)
+ 		"Content-Type":             "application/x-protobuf",
+ 		"User-Agent":               a.userAgent,
+ 		"Authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": IdentityClientExtA(),
++		"x-goog-ext-174067345-bin": IdentityClientExtB(),
+ 	}
+ 
+ 	// Create the request
+@@ -807,8 +802,8 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
+ 		"Content-Type":             "application/x-protobuf",
+ 		"User-Agent":               a.userAgent,
+ 		"Authorization":            "Bearer " + bearerToken,
+-		"x-goog-ext-173412678-bin": "CgcIAhClARgC",
+-		"x-goog-ext-174067345-bin": "CgIIAg==",
++		"x-goog-ext-173412678-bin": IdentityClientExtA(),
++		"x-goog-ext-174067345-bin": IdentityClientExtB(),
+ 	}
+ 
+ 	// Create the request
+diff --git a/core/behavior.go b/core/behavior.go
+new file mode 100644
+index 0000000..f5ad358
+--- /dev/null
++++ b/core/behavior.go
+@@ -0,0 +1,55 @@
++package core
++
++import (
++	"math/rand"
++	"os"
++	"strings"
++	"time"
++)
++
++// Behavioural de-fingerprinting helpers.
++//
++// Upstream processes files in a deterministic order with no pause between
++// requests, so every installation of the client produces the same request
++// pattern. Both are weak but free-to-remove signals.
++
++// shuffleWorkItems randomises the upload order.
++func shuffleWorkItems(items []UploadWorkItem) {
++	if len(items) < 2 {
++		return
++	}
++	rand.Shuffle(len(items), func(i, j int) {
++		items[i], items[j] = items[j], items[i]
++	})
++}
++
++// interUploadDelay returns a randomised pause before the next upload.
++// Tune with GOTOHP_UPLOAD_DELAY_MIN_MS / GOTOHP_UPLOAD_DELAY_JITTER_MS.
++// Set both to 0 to disable the pause entirely.
++func interUploadDelay() time.Duration {
++	base := envInt("GOTOHP_UPLOAD_DELAY_MIN_MS", 800)
++	spread := envInt("GOTOHP_UPLOAD_DELAY_JITTER_MS", 2400)
++	if base <= 0 && spread <= 0 {
++		return 0
++	}
++	if spread < 0 {
++		spread = 0
++	}
++	return time.Duration(base+rand.Intn(spread+1)) * time.Millisecond
++}
++
++// envInt reads a non-negative integer environment variable.
++func envInt(key string, fallback int) int {
++	v := strings.TrimSpace(os.Getenv(key))
++	if v == "" {
++		return fallback
++	}
++	n := 0
++	for _, c := range v {
++		if c < '0' || c > '9' {
++			return fallback
++		}
++		n = n*10 + int(c-'0')
++	}
++	return n
++}
+\ No newline at end of file
+diff --git a/core/configmanager.go b/core/configmanager.go
+index 35431a0..58297df 100644
+--- a/core/configmanager.go
++++ b/core/configmanager.go
+@@ -12,6 +12,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/knadh/koanf/parsers/yaml"
+ 	"github.com/knadh/koanf/providers/file"
+@@ -719,9 +720,23 @@ func LoadConfig(path string) error {
+ 	configMu.Lock()
+ 	defer configMu.Unlock()
+ 	ConfigPath = path
++	// A stored identity profile sits next to the config file and defines the
++	// device identity this installation presents. Environment variables still
++	// take precedence over the stored profile.
++	applyStoredProfile(path)
+ 	return loadConfigLocked()
+ }
+ 
++// applyStoredProfile promotes identity.profile into the process-wide defaults.
++// A missing or unreadable profile is not an error: defaults are used instead.
++func applyStoredProfile(configPath string) {
++	p, err := LoadProfile(configPath)
++	if err != nil || p == nil {
++		return
++	}
++	p.ApplyToDefaults()
++}
++
+ func loadConfigLocked() error {
+ 	if ConfigPath == "" {
+ 		determineConfigPath()
+@@ -747,6 +762,64 @@ func updateAppConfig(update func(*Config)) {
+ }
+ 
+ // saveAppConfigLocked persists AppConfig while the caller holds configMu for writing.
++// NormalizeStoredCredentials rewrites the identity-bearing parameters of every
++// stored credential so they agree with the active identity profile. The config
++// file is backed up first. With dryRun set nothing is written.
++func NormalizeStoredCredentials(dryRun bool) ([]string, error) {
++	configMu.Lock()
++	defer configMu.Unlock()
++
++	var report []string
++	changed := false
++
++	for index, credential := range AppConfig.Account.Credentials {
++		normalized, err := NormalizeCredential(credential)
++		if err != nil {
++			report = append(report, fmt.Sprintf("skipped: %v", err))
++			continue
++		}
++		oldValues, errOld := url.ParseQuery(credential)
++		newValues, errNew := url.ParseQuery(normalized)
++		if errOld != nil || errNew != nil {
++			report = append(report, "skipped: unparsable credential")
++			continue
++		}
++
++		email := oldValues.Get("Email")
++		var diffs []string
++		for _, key := range []string{
++			"sdk_version", "lang", "device_country", "operatorCountry",
++			"google_play_services_version",
++		} {
++			if oldValues.Get(key) != newValues.Get(key) {
++				diffs = append(diffs, fmt.Sprintf("%s: %q -> %q",
++					key, oldValues.Get(key), newValues.Get(key)))
++			}
++		}
++		if len(diffs) == 0 {
++			report = append(report, fmt.Sprintf("%s: already consistent", email))
++			continue
++		}
++		report = append(report, fmt.Sprintf("%s: %s", email, strings.Join(diffs, "; ")))
++		if !dryRun {
++			AppConfig.Account.Credentials[index] = normalized
++			changed = true
++		}
++	}
++
++	if !changed {
++		return report, nil
++	}
++	if ConfigPath != "" {
++		if original, err := os.ReadFile(ConfigPath); err == nil && len(original) > 0 {
++			backup := fmt.Sprintf("%s.bak-%s", ConfigPath, time.Now().Format("20060102-150405"))
++			_ = os.WriteFile(backup, original, 0o600)
++			report = append(report, "backup: "+backup)
++		}
++	}
++	return report, saveAppConfigLocked()
++}
++
+ func saveAppConfigLocked() error {
+ 	k := koanf.New(".")
+ 
+diff --git a/core/create_media_items.go b/core/create_media_items.go
+index 964f9cd..70b1564 100644
+--- a/core/create_media_items.go
++++ b/core/create_media_items.go
+@@ -58,11 +58,11 @@ func buildLivePhotoCommitPolicy(api *Api) LivePhotoCommitPolicy {
+ 	model := api.model
+ 	if api.saver {
+ 		storagePolicy = 1
+-		model = "Pixel 2"
++		model = IdentitySaverModel()
+ 	}
+ 	// Use Quota selects the current quota-counting device regardless of quality.
+ 	if api.useQuota {
+-		model = "Pixel 8"
++		model = IdentityQuotaModel()
+ 	}
+ 	return LivePhotoCommitPolicy{
+ 		StoragePolicy: storagePolicy,
+diff --git a/core/googleauth.go b/core/googleauth.go
+index e18ba98..3e0c3fc 100644
+--- a/core/googleauth.go
++++ b/core/googleauth.go
+@@ -276,13 +276,13 @@ func buildGooglePhotosCredential(email string, masterToken string, androidID str
+ 		"callerPkg":                    {googlePhotosPackage},
+ 		"callerSig":                    {googlePhotosSig},
+ 		"client_sig":                   {googlePhotosSig},
+-		"device_country":               {"us"},
++		"device_country":               {IdentityDeviceCountry()},
+ 		"Email":                        {email},
+-		"google_play_services_version": {"240913000"},
+-		"lang":                         {"en_US"},
++		"google_play_services_version": {IdentityPlayServicesVersion()},
++		"lang":                         {IdentityLangTag()},
+ 		"oauth2_foreground":            {"1"},
+-		"operatorCountry":              {"us"},
+-		"sdk_version":                  {"33"},
++		"operatorCountry":              {IdentityDeviceCountry()},
++		"sdk_version":                  {IdentitySdkVersion()},
+ 		"service":                      {googlePhotosService},
+ 		"source":                       {"android"},
+ 		"Token":                        {masterToken},
+@@ -290,6 +290,30 @@ func buildGooglePhotosCredential(email string, masterToken string, androidID str
+ 	return values.Encode()
+ }
+ 
++// NormalizeCredential rewrites the identity-bearing parameters of an existing
++// credential so they agree with the active identity profile. Everything else
++// (Token, androidId, Email, signatures) is preserved byte for byte, so no
++// re-authentication is required.
++//
++// This exists because upstream hard-codes device_country/lang/sdk_version in
++// every credential it creates, which makes them a shared fingerprint and can
++// contradict the emulated device (for example sdk_version=33 on a Pixel 1).
++func NormalizeCredential(credential string) (string, error) {
++	values, err := url.ParseQuery(credential)
++	if err != nil {
++		return "", fmt.Errorf("parse credential: %w", err)
++	}
++	if values.Get("Token") == "" {
++		return "", fmt.Errorf("credential has no Token; refusing to rewrite")
++	}
++	values.Set("device_country", IdentityDeviceCountry())
++	values.Set("operatorCountry", IdentityDeviceCountry())
++	values.Set("lang", IdentityLangTag())
++	values.Set("sdk_version", IdentitySdkVersion())
++	values.Set("google_play_services_version", IdentityPlayServicesVersion())
++	return values.Encode(), nil
++}
++
+ func validateGooglePhotosCredential(credential string, proxy string) error {
+ 	api, err := newAPIFromCredential(credential, proxy)
+ 	if err != nil {
+diff --git a/core/httpclient.go b/core/httpclient.go
+index 821dc0c..7759cfc 100644
+--- a/core/httpclient.go
++++ b/core/httpclient.go
+@@ -22,16 +22,27 @@ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
+ 	transport.MaxConnsPerHost = 10
+ 	transport.IdleConnTimeout = 90 * time.Second
+ 
+-	// Configure proxy if provided
+-	if proxyURLStr != "" {
+-		proxyURL, err := url.Parse(proxyURLStr)
+-		if err != nil {
+-			return nil, err
+-		}
++	// Resolve the proxy once; the same URL is used either by the standard
++	// library or by our own CONNECT tunnelling.
++	proxyURL, err := resolveProxy(proxyURLStr)
++	if err != nil {
++		return nil, err
++	}
++
++	if proxyURL != nil {
+ 		transport.Proxy = http.ProxyURL(proxyURL)
+ 		transport.TLSClientConfig.InsecureSkipVerify = true
+ 	}
+ 
++	if tlsFingerprintEnabled() {
++		// IMPORTANT: with transport.Proxy set, the Go standard library performs
++		// CONNECT and the TLS handshake itself, which bypasses DialTLSContext
++		// entirely and silently defeats the fingerprint emulation. Clear the
++		// proxy here and let the custom dialer establish the tunnel.
++		transport.Proxy = nil
++		applyTLSFingerprint(transport, proxyURL, 30*time.Second)
++	}
++
+ 	client := &http.Client{
+ 		Transport: transport,
+ 		Timeout:   0, // No timeout for large uploads - context handles cancellation
+@@ -40,6 +51,31 @@ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
+ 	return client, nil
+ }
+ 
++// resolveProxy returns the proxy URL to use, or nil when none applies.
++// An empty argument falls back to the process environment.
++func resolveProxy(proxyURLStr string) (*url.URL, error) {
++	raw := strings.TrimSpace(proxyURLStr)
++	if raw == "" {
++		raw = proxyFromEnvironmentRaw()
++	}
++	if raw == "" {
++		return nil, nil
++	}
++	if !strings.Contains(raw, "://") {
++		raw = "http://" + raw
++	}
++	u, err := url.Parse(raw)
++	if err != nil {
++		return nil, fmt.Errorf("failed to parse proxy URL: %w", err)
++	}
++	switch strings.ToLower(u.Scheme) {
++	case "http", "https", "socks5", "socks5h":
++		return u, nil
++	default:
++		return nil, fmt.Errorf("unsupported proxy scheme: %s", u.Scheme)
++	}
++}
++
+ // RetryConfig holds configuration for retry behavior
+ type RetryConfig struct {
+ 	MaxRetries   int
+diff --git a/core/identity.go b/core/identity.go
+new file mode 100644
+index 0000000..fdd8c34
+--- /dev/null
++++ b/core/identity.go
+@@ -0,0 +1,170 @@
++package core
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++	"strings"
++)
++
++// Device identity presented to Google Photos.
++//
++// Upstream hard-codes a single Pixel profile, so every installation looks
++// byte-identical on the wire. The values below are collected in one place so
++// that a build, or a single run, can present a coherent and unique profile.
++//
++// Build-time overrides (go build -ldflags):
++//
++//	-X app/core.DefaultDeviceModel=Pixel
++//
++// Runtime overrides (environment variables):
++//
++//	GOTOHP_DEVICE_MODEL / GOTOHP_DEVICE_MAKE / GOTOHP_ANDROID_VERSION /
++//	GOTOHP_ANDROID_API / GOTOHP_BUILD / GOTOHP_CLIENT_VERSION /
++//	GOTOHP_CRONET_VERSION / GOTOHP_AUTH_UA / GOTOHP_LANG /
++//	GOTOHP_SAVER_MODEL / GOTOHP_QUOTA_MODEL / GOTOHP_EXT_173412678 /
++//	GOTOHP_EXT_174067345
++//
++// IMPORTANT: the quota waiver only survives while the model stays a
++// first-generation Pixel (Pixel / Pixel XL). Do not change the model to a
++// newer device.
++var (
++	DefaultDeviceModel         = "Pixel XL"
++	DefaultDeviceMake          = "Google"
++	DefaultDeviceAndroidVer    = "Android 9"
++	DefaultDeviceAndroidAPI    = "28"
++	DefaultDeviceBuild         = "PQ2A.190205.001"
++	DefaultClientVersionCode   = "49029607"
++	DefaultCronetVersion       = "127.0.6510.5"
++	DefaultGoogleAuthUserAgent = "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip"
++	DefaultLanguage            = ""
++	DefaultSaverModel          = "Pixel 2"
++	DefaultQuotaModel          = "Pixel 8"
++	// Credential-level parameters. Upstream hard-codes these, so every
++	// installation sends byte-identical values on every token refresh.
++	DefaultDeviceCountry      = "us"
++	DefaultPlayServicesVersion = "240913000"
++
++	// Opaque client capability blobs sent with commit requests. These are
++	// carried over verbatim from upstream; they are required for the commit
++	// endpoint to accept the payload.
++	DefaultClientExt173412678 = "CgcIAhClARgC"
++	DefaultClientExt174067345 = "CgIIAg=="
++)
++
++func envOr(key, fallback string) string {
++	if v := os.Getenv(key); v != "" {
++		return v
++	}
++	return fallback
++}
++
++// IdentityModel returns the device model reported to Google.
++func IdentityModel() string { return envOr("GOTOHP_DEVICE_MODEL", DefaultDeviceModel) }
++
++// IdentityMake returns the device manufacturer.
++func IdentityMake() string { return envOr("GOTOHP_DEVICE_MAKE", DefaultDeviceMake) }
++
++// IdentityAndroidVer returns the human-readable Android version string.
++func IdentityAndroidVer() string {
++	return envOr("GOTOHP_ANDROID_VERSION", DefaultDeviceAndroidVer)
++}
++
++// IdentityAndroidAPI returns the numeric Android API level.
++func IdentityAndroidAPI() int64 {
++	n, err := strconv.ParseInt(envOr("GOTOHP_ANDROID_API", DefaultDeviceAndroidAPI), 10, 64)
++	if err != nil || n <= 0 {
++		n = 28
++	}
++	return n
++}
++
++// IdentityBuild returns the Android build fingerprint id.
++func IdentityBuild() string { return envOr("GOTOHP_BUILD", DefaultDeviceBuild) }
++
++// IdentityClientVersionCode returns the Google Photos client version code.
++func IdentityClientVersionCode() int64 {
++	n, err := strconv.ParseInt(envOr("GOTOHP_CLIENT_VERSION", DefaultClientVersionCode), 10, 64)
++	if err != nil || n <= 0 {
++		n = 49029607
++	}
++	return n
++}
++
++// IdentityCronetVersion returns the Cronet (Chromium net stack) version.
++func IdentityCronetVersion() string {
++	return envOr("GOTOHP_CRONET_VERSION", DefaultCronetVersion)
++}
++
++// IdentityAuthUserAgent returns the User-Agent used for the auth endpoint.
++func IdentityAuthUserAgent() string {
++	return envOr("GOTOHP_AUTH_UA", DefaultGoogleAuthUserAgent)
++}
++
++// IdentitySaverModel returns the model reported for storage-saver uploads.
++func IdentitySaverModel() string { return envOr("GOTOHP_SAVER_MODEL", DefaultSaverModel) }
++
++// IdentityQuotaModel returns the model reported for quota-counting uploads.
++func IdentityQuotaModel() string { return envOr("GOTOHP_QUOTA_MODEL", DefaultQuotaModel) }
++
++// IdentityDeviceCountry returns the country reported in auth parameters.
++func IdentityDeviceCountry() string {
++	return strings.ToLower(envOr("GOTOHP_DEVICE_COUNTRY", DefaultDeviceCountry))
++}
++
++// IdentityPlayServicesVersion returns the Google Play services version code.
++func IdentityPlayServicesVersion() string {
++	return envOr("GOTOHP_PLAY_SERVICES_VERSION", DefaultPlayServicesVersion)
++}
++
++// IdentitySdkVersion renders the Android API level as the string Google's auth
++// endpoint expects. Deriving it from the same source as the User-Agent keeps
++// the two from contradicting each other.
++func IdentitySdkVersion() string {
++	return strconv.FormatInt(IdentityAndroidAPI(), 10)
++}
++
++// IdentityLangTag renders the language in the underscore form used by auth
++// parameters (en-US becomes en_US).
++func IdentityLangTag() string {
++	lang := IdentityLanguage("")
++	if lang == "" {
++		lang = "en_US"
++	}
++	return strings.ReplaceAll(lang, "-", "_")
++}
++
++// IdentityClientExtA returns the first capability blob.
++func IdentityClientExtA() string {
++	return envOr("GOTOHP_EXT_173412678", DefaultClientExt173412678)
++}
++
++// IdentityClientExtB returns the second capability blob.
++func IdentityClientExtB() string {
++	return envOr("GOTOHP_EXT_174067345", DefaultClientExt174067345)
++}
++
++// IdentityClientExt returns both capability blobs.
++func IdentityClientExt() (string, string) { return IdentityClientExtA(), IdentityClientExtB() }
++
++// IdentityLanguage resolves the Accept-Language value sent with every request.
++// An explicit GOTOHP_LANG wins; otherwise the stored default (set from the
++// identity profile) is used; otherwise the credential's own lang parameter.
++func IdentityLanguage(credential string) string {
++	if v := os.Getenv("GOTOHP_LANG"); v != "" {
++		return v
++	}
++	if DefaultLanguage != "" {
++		return DefaultLanguage
++	}
++	return credential
++}
++
++// AppUserAgent renders the Google Photos app User-Agent for the active identity.
++func AppUserAgent(language string) string {
++	return fmt.Sprintf(
++		"com.google.android.apps.photos/%d (Linux; U; %s; %s; %s; Build/%s; Cronet/%s) (gzip)",
++		IdentityClientVersionCode(), IdentityAndroidVer(), language,
++		IdentityModel(), IdentityBuild(), IdentityCronetVersion(),
++	)
++}
+\ No newline at end of file
+diff --git a/core/identity_profile.go b/core/identity_profile.go
+new file mode 100644
+index 0000000..39c7e78
+--- /dev/null
++++ b/core/identity_profile.go
+@@ -0,0 +1,288 @@
++package core
++
++import (
++	"fmt"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// pixelBuilds lists combinations of first-generation Pixel devices with build
++// metadata that actually shipped together. Keeping model / Android version /
++// API level / build id mutually consistent matters: an incoherent combination
++// is itself a signal that the device is synthetic.
++//
++// Only first-generation Pixel devices are included on purpose — they are the
++// only models whose "unlimited original-quality" entitlement is still alive.
++var pixelBuilds = []struct {
++	Model, AndroidVer, AndroidAPI, Build, CronetVersion string
++}{
++	{"Pixel XL", "Android 9", "28", "PQ2A.190205.001", "68.0.3440.91"},
++	{"Pixel XL", "Android 9", "28", "PQ3A.190801.002", "70.0.3538.110"},
++	{"Pixel XL", "Android 10", "29", "QQ3A.200805.001", "76.0.3809.132"},
++	{"Pixel XL", "Android 10", "29", "QQ3A.200805.001", "80.0.3987.132"},
++	{"Pixel", "Android 9", "28", "PQ2A.190205.001", "68.0.3440.91"},
++	{"Pixel", "Android 9", "28", "PQ3A.190801.002", "72.0.3626.121"},
++	{"Pixel", "Android 10", "29", "QQ3A.200805.001", "78.0.3904.108"},
++	{"Pixel", "Android 10", "29", "QQ3A.200805.001", "83.0.4103.116"},
++	{"Pixel", "Android 10", "29", "QQ3A.200902.001", "81.0.4044.138"},
++	{"Pixel XL", "Android 9", "28", "PKQ1.181203.001", "71.0.3578.99"},
++	{"Pixel XL", "Android 10", "29", "QQ3A.200905.001", "84.0.4147.125"},
++}
++
++var pixelClientVersionCodes = []int64{
++	48995415, 49010401, 49029607, 49038112, 49043514,
++	49100411, 49133800, 49175518, 49220104, 49266983,
++}
++
++var pixelLanguageProfiles = []string{
++	"zh-CN", "zh-TW", "zh-HK", "en-US", "en-GB", "ja-JP", "ko-KR", "de-DE", "fr-FR", "es-ES",
++}
++
++// pixelTLSProfiles restricts random selection to profiles that are plausible
++// for an Android/Cronet client. Safari/iOS are selectable manually but would
++// look inconsistent on an Android device, so they are never auto-chosen.
++var pixelTLSProfiles = PlausibleTLSProfiles
++
++// IdentityProfile is the device identity a single installation presents.
++type IdentityProfile struct {
++	Model          string
++	Make           string
++	AndroidVersion string
++	AndroidAPI     string
++	Build          string
++	CronetVersion  string
++	Language       string
++	ClientVersion  int64
++	AuthUserAgent  string
++	TLSFingerprint string
++	SaverModel     string
++	QuotaModel     string
++	CreatedAt      string
++	Seed           int64
++}
++
++// AuthUserAgentFor renders the matching GoogleAuth User-Agent.
++func (p IdentityProfile) AuthUserAgentFor() string {
++	return fmt.Sprintf("GoogleAuth/1.4 (%s %s); gzip", p.Model, p.Build)
++}
++
++// Describe renders a single-line summary for display.
++func (p IdentityProfile) Describe() string {
++	return fmt.Sprintf(
++		"model=%s android=%s(API %s) build=%s cronet=%s client=%d lang=%s tls=%s",
++		p.Model, p.AndroidVersion, p.AndroidAPI, p.Build, p.CronetVersion,
++		p.ClientVersion, p.Language, p.TLSFingerprint,
++	)
++}
++
++// ApplyToDefaults promotes the profile to the process-wide defaults.
++// Environment variables still take precedence over these values.
++func (p IdentityProfile) ApplyToDefaults() {
++	if p.Model != "" {
++		DefaultDeviceModel = p.Model
++	}
++	if p.Make != "" {
++		DefaultDeviceMake = p.Make
++	}
++	if p.AndroidVersion != "" {
++		DefaultDeviceAndroidVer = p.AndroidVersion
++	}
++	if p.AndroidAPI != "" {
++		DefaultDeviceAndroidAPI = p.AndroidAPI
++	}
++	if p.Build != "" {
++		DefaultDeviceBuild = p.Build
++	}
++	if p.ClientVersion != 0 {
++		DefaultClientVersionCode = strconv.FormatInt(p.ClientVersion, 10)
++	}
++	if p.CronetVersion != "" {
++		DefaultCronetVersion = p.CronetVersion
++	}
++	if p.AuthUserAgent != "" {
++		DefaultGoogleAuthUserAgent = p.AuthUserAgent
++	}
++	if p.Language != "" {
++		DefaultLanguage = p.Language
++	}
++	if p.TLSFingerprint != "" {
++		DefaultTLSFingerprint = p.TLSFingerprint
++	}
++	if p.SaverModel != "" {
++		DefaultSaverModel = p.SaverModel
++	}
++	if p.QuotaModel != "" {
++		DefaultQuotaModel = p.QuotaModel
++	}
++}
++
++// RandomIdentity builds a randomised, internally consistent profile.
++// When model is non-empty it pins the device model (Pixel or Pixel XL).
++func RandomIdentity(rnd *rand.Rand, model string) IdentityProfile {
++	var candidates []int
++	for i, b := range pixelBuilds {
++		if model == "" || strings.EqualFold(b.Model, model) {
++			candidates = append(candidates, i)
++		}
++	}
++	if len(candidates) == 0 {
++		// Unknown model requested: fall back to the full table.
++		for i := range pixelBuilds {
++			candidates = append(candidates, i)
++		}
++	}
++	picked := pixelBuilds[candidates[rnd.Intn(len(candidates))]]
++
++	p := IdentityProfile{
++		Model:          picked.Model,
++		Make:           "Google",
++		AndroidVersion: picked.AndroidVer,
++		AndroidAPI:     picked.AndroidAPI,
++		Build:          picked.Build,
++		CronetVersion:  picked.CronetVersion,
++		Language:       pixelLanguageProfiles[rnd.Intn(len(pixelLanguageProfiles))],
++		ClientVersion:  pixelClientVersionCodes[rnd.Intn(len(pixelClientVersionCodes))],
++		TLSFingerprint: pixelTLSProfiles[rnd.Intn(len(pixelTLSProfiles))],
++		SaverModel:     "Pixel 2",
++		QuotaModel:     "Pixel 8",
++		Seed:           rnd.Int63(),
++		CreatedAt:      time.Now().Format(time.RFC3339),
++	}
++	p.AuthUserAgent = p.AuthUserAgentFor()
++	return p
++}
++
++// ProfilePath returns the identity profile location that sits next to the
++// config file.
++// ProfilePath returns the identity profile location.
++//
++// When a config path is given the profile sits next to it. Otherwise it sits
++// next to the executable, so the profile is found no matter which directory the
++// process was started from (important for launchd, whose working directory
++// differs from an interactive shell).
++func ProfilePath(configPath string) string {
++	if configPath != "" {
++		return filepath.Join(filepath.Dir(configPath), "identity.profile")
++	}
++	if exe, err := os.Executable(); err == nil {
++		return filepath.Join(filepath.Dir(exe), "identity.profile")
++	}
++	return "identity.profile"
++}
++
++// LoadProfile reads a key=value identity profile. A missing file yields an
++// empty profile and a nil error so callers can proceed with defaults.
++func LoadProfile(configPath string) (*IdentityProfile, error) {
++	path := ProfilePath(configPath)
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return &IdentityProfile{}, nil
++		}
++		return nil, err
++	}
++	p := &IdentityProfile{}
++	for _, line := range strings.Split(string(raw), "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		k, v, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		k = strings.TrimSpace(k)
++		v = strings.TrimSpace(v)
++		switch k {
++		case "model":
++			p.Model = v
++		case "make":
++			p.Make = v
++		case "android_version":
++			p.AndroidVersion = v
++		case "android_api":
++			p.AndroidAPI = v
++		case "build":
++			p.Build = v
++		case "cronet_version":
++			p.CronetVersion = v
++		case "language":
++			p.Language = v
++		case "client_version":
++			if n, e := strconv.ParseInt(v, 10, 64); e == nil {
++				p.ClientVersion = n
++			}
++		case "auth_user_agent":
++			p.AuthUserAgent = v
++		case "tls_fingerprint":
++			p.TLSFingerprint = v
++		case "saver_model":
++			p.SaverModel = v
++		case "quota_model":
++			p.QuotaModel = v
++		case "created_at":
++			p.CreatedAt = v
++		case "seed":
++			if n, e := strconv.ParseInt(v, 10, 64); e == nil {
++				p.Seed = n
++			}
++		}
++	}
++	if p.AuthUserAgent == "" && p.Model != "" && p.Build != "" {
++		p.AuthUserAgent = p.AuthUserAgentFor()
++	}
++	return p, nil
++}
++
++// SaveProfile writes the profile as key=value with owner-only permissions.
++func SaveProfile(configPath string, p IdentityProfile) error {
++	path := ProfilePath(configPath)
++	if p.AuthUserAgent == "" {
++		p.AuthUserAgent = p.AuthUserAgentFor()
++	}
++	var b strings.Builder
++	b.WriteString("# GoogleUnlimited device identity for this installation.\n")
++	b.WriteString("# Only first-generation Pixel devices are listed on purpose.\n")
++	fmt.Fprintf(&b, "model=%s\n", p.Model)
++	fmt.Fprintf(&b, "make=%s\n", p.Make)
++	fmt.Fprintf(&b, "android_version=%s\n", p.AndroidVersion)
++	fmt.Fprintf(&b, "android_api=%s\n", p.AndroidAPI)
++	fmt.Fprintf(&b, "build=%s\n", p.Build)
++	fmt.Fprintf(&b, "cronet_version=%s\n", p.CronetVersion)
++	fmt.Fprintf(&b, "language=%s\n", p.Language)
++	fmt.Fprintf(&b, "client_version=%d\n", p.ClientVersion)
++	fmt.Fprintf(&b, "auth_user_agent=%s\n", p.AuthUserAgent)
++	fmt.Fprintf(&b, "tls_fingerprint=%s\n", p.TLSFingerprint)
++	fmt.Fprintf(&b, "saver_model=%s\n", p.SaverModel)
++	fmt.Fprintf(&b, "quota_model=%s\n", p.QuotaModel)
++	fmt.Fprintf(&b, "created_at=%s\n", p.CreatedAt)
++	fmt.Fprintf(&b, "seed=%d\n", p.Seed)
++
++	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
++		return err
++	}
++	return os.Chmod(path, 0o600)
++}
++
++// CurrentIdentity renders the identity that is actually in effect right now,
++// taking environment variable overrides into account.
++func CurrentIdentity() IdentityProfile {
++	return IdentityProfile{
++		Model:          IdentityModel(),
++		Make:           IdentityMake(),
++		AndroidVersion: IdentityAndroidVer(),
++		AndroidAPI:     strconv.FormatInt(IdentityAndroidAPI(), 10),
++		Build:          IdentityBuild(),
++		CronetVersion:  IdentityCronetVersion(),
++		Language:       IdentityLanguage(""),
++		ClientVersion:  IdentityClientVersionCode(),
++		AuthUserAgent:  IdentityAuthUserAgent(),
++		TLSFingerprint: TLSFingerprintName(),
++		SaverModel:     IdentitySaverModel(),
++		QuotaModel:     IdentityQuotaModel(),
++	}
++}
+\ No newline at end of file
+diff --git a/core/tlsfingerprint.go b/core/tlsfingerprint.go
+new file mode 100644
+index 0000000..f4d133d
+--- /dev/null
++++ b/core/tlsfingerprint.go
+@@ -0,0 +1,262 @@
++package core
++
++import (
++	"bufio"
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"fmt"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"strings"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++)
++
++// TLS fingerprint emulation.
++//
++// The Go standard library emits an identical TLS ClientHello for every build of
++// this program, which is the single strongest shared signal across all
++// installations. Presenting a ClientHello that matches a mainstream browser /
++// mobile stack removes that signal.
++//
++// The feature is best-effort: any failure falls back to the standard Go TLS
++// stack so uploads keep working. Disable with GOTOHP_TLS_FINGERPRINT=off.
++
++// DefaultTLSFingerprint selects the ClientHello profile to emulate.
++// "chrome" is the closest match to Cronet, which is what the real Google
++// Photos Android client uses.
++var DefaultTLSFingerprint = "chrome"
++
++// TLSFingerprintName returns the configured profile name.
++func TLSFingerprintName() string {
++	return envOr("GOTOHP_TLS_FINGERPRINT", DefaultTLSFingerprint)
++}
++
++// tlsFingerprintEnabled reports whether emulation should be attempted.
++func tlsFingerprintEnabled() bool {
++	v := strings.ToLower(strings.TrimSpace(TLSFingerprintName()))
++	return v != "" && v != "off" && v != "none" && v != "0" && v != "false"
++}
++
++// PlausibleTLSProfiles lists the profiles that make sense for an Android
++// Google Photos client (Cronet is Chromium based). Emulating an iOS or Safari
++// stack on an Android device would itself be inconsistent, so those are
++// available for manual selection but never chosen at random.
++var PlausibleTLSProfiles = []string{
++	"chrome", "chrome_133", "chrome_120", "chrome_115", "chrome_106",
++	"chrome_102", "chrome_96", "chrome_87", "android",
++}
++
++// chromeHelloID maps a profile name to a uTLS ClientHelloID.
++// The constant set depends on the uTLS version; these exist in v1.8.x.
++func chromeHelloID(profile string) (utls.ClientHelloID, bool) {
++	switch strings.ToLower(strings.TrimSpace(profile)) {
++	case "chrome", "":
++		return utls.HelloChrome_Auto, true
++	case "chrome_133":
++		return utls.HelloChrome_133, true
++	case "chrome_131":
++		return utls.HelloChrome_131, true
++	case "chrome_120":
++		return utls.HelloChrome_120, true
++	case "chrome_115":
++		return utls.HelloChrome_115_PQ, true
++	case "chrome_106":
++		return utls.HelloChrome_106_Shuffle, true
++	case "chrome_102":
++		return utls.HelloChrome_102, true
++	case "chrome_100":
++		return utls.HelloChrome_100, true
++	case "chrome_96":
++		return utls.HelloChrome_96, true
++	case "chrome_87":
++		return utls.HelloChrome_87, true
++	case "firefox":
++		return utls.HelloFirefox_Auto, true
++	case "firefox_120":
++		return utls.HelloFirefox_120, true
++	case "safari":
++		return utls.HelloSafari_16_0, true
++	case "edge":
++		return utls.HelloEdge_106, true
++	case "android":
++		return utls.HelloAndroid_11_OkHttp, true
++	case "ios":
++		return utls.HelloIOS_14, true
++	default:
++		return utls.ClientHelloID{}, false
++	}
++}
++
++// TLSProfileAvailable reports whether the named profile is known.
++func TLSProfileAvailable(profile string) bool {
++	_, ok := chromeHelloID(profile)
++	return ok
++}
++
++// bufferedConn replays bytes read ahead while parsing the proxy CONNECT reply.
++type bufferedConn struct {
++	net.Conn
++	reader *bufio.Reader
++}
++
++func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
++
++// proxyFromEnvironmentRaw returns the raw proxy string from the environment.
++func proxyFromEnvironmentRaw() string {
++	for _, key := range []string{
++		"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy",
++	} {
++		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
++			return raw
++		}
++	}
++	return ""
++}
++
++// dialThroughProxy opens a TCP tunnel to targetAddr through an HTTP proxy.
++func dialThroughProxy(
++	ctx context.Context, proxyURL *url.URL, targetAddr string, timeout time.Duration,
++) (net.Conn, error) {
++	proxyAddr := proxyURL.Host
++	if proxyURL.Port() == "" {
++		switch strings.ToLower(proxyURL.Scheme) {
++		case "https":
++			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "443")
++		default:
++			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "80")
++		}
++	}
++
++	dialer := &net.Dialer{Timeout: timeout}
++	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
++	if err != nil {
++		return nil, err
++	}
++
++	req := &http.Request{
++		Method: http.MethodConnect,
++		URL:    &url.URL{Opaque: targetAddr},
++		Host:   targetAddr,
++		Header: http.Header{},
++	}
++	if user := proxyURL.User; user != nil {
++		password, _ := user.Password()
++		req.Header.Set("Proxy-Authorization",
++			"Basic "+base64.StdEncoding.EncodeToString([]byte(user.Username()+":"+password)))
++	}
++
++	if deadline, ok := ctx.Deadline(); ok {
++		_ = conn.SetDeadline(deadline)
++	} else {
++		_ = conn.SetDeadline(time.Now().Add(timeout))
++	}
++	if err := req.Write(conn); err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++
++	br := bufio.NewReader(conn)
++	resp, err := http.ReadResponse(br, req)
++	if err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		_ = conn.Close()
++		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
++	}
++	_ = conn.SetDeadline(time.Time{})
++	return &bufferedConn{Conn: conn, reader: br}, nil
++}
++
++// newFingerprintDialer performs a uTLS handshake with the selected profile,
++// tunnelling through an HTTP proxy when one is configured.
++func newFingerprintDialer(
++	profile string, proxyURL *url.URL, timeout time.Duration,
++) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		host, _, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, err
++		}
++		helloID, ok := chromeHelloID(profile)
++		if !ok {
++			return nil, fmt.Errorf("unsupported TLS fingerprint profile: %s", profile)
++		}
++
++		var rawConn net.Conn
++		if proxyURL != nil {
++			rawConn, err = dialThroughProxy(ctx, proxyURL, addr, timeout)
++		} else {
++			d := &net.Dialer{Timeout: timeout}
++			rawConn, err = d.DialContext(ctx, network, addr)
++		}
++		if err != nil {
++			return nil, err
++		}
++
++		spec, err := utls.UTLSIdToSpec(helloID)
++		if err != nil {
++			_ = rawConn.Close()
++			return nil, err
++		}
++
++		// Speak only HTTP/1.1 in ALPN: the returned connection is not a
++		// *tls.Conn, so the standard library cannot negotiate HTTP/2 on it.
++		for i := range spec.Extensions {
++			if alpn, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
++				alpn.AlpnProtocols = []string{"http/1.1"}
++			}
++		}
++
++		uconn := utls.UClient(rawConn, &utls.Config{
++			ServerName: host,
++			MinVersion: tls.VersionTLS12,
++		}, utls.HelloCustom)
++		if err := uconn.ApplyPreset(&spec); err != nil {
++			_ = rawConn.Close()
++			return nil, err
++		}
++		if err := uconn.HandshakeContext(ctx); err != nil {
++			_ = rawConn.Close()
++			return nil, err
++		}
++		state := uconn.ConnectionState()
++		if !state.HandshakeComplete || len(state.PeerCertificates) == 0 {
++			_ = rawConn.Close()
++			return nil, fmt.Errorf("TLS handshake did not complete")
++		}
++		return uconn, nil
++	}
++}
++
++// applyTLSFingerprint installs the fingerprint dialer on the transport.
++// Any failure falls back to the standard Go TLS stack so uploads keep working.
++func applyTLSFingerprint(transport *http.Transport, proxyURL *url.URL, timeout time.Duration) {
++	if !tlsFingerprintEnabled() {
++		return
++	}
++	profile := TLSFingerprintName()
++	if !TLSProfileAvailable(profile) {
++		return
++	}
++	dialTLS := newFingerprintDialer(profile, proxyURL, timeout)
++
++	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++		conn, err := dialTLS(ctx, network, addr)
++		if err == nil {
++			return conn, nil
++		}
++		d := &tls.Dialer{
++			Config:    transport.TLSClientConfig,
++			NetDialer: &net.Dialer{Timeout: timeout},
++		}
++		return d.DialContext(ctx, network, addr)
++	}
++}
+\ No newline at end of file
+diff --git a/core/upload.go b/core/upload.go
+index 39a0295..e6044ce 100644
+--- a/core/upload.go
++++ b/core/upload.go
+@@ -11,6 +11,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ // FilesDroppedEvent is emitted when files are dropped on any drop zone
+@@ -196,6 +197,10 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
+ 		m.reporter.TotalBytes(totalBytes)
+ 	}()
+ 
++	// Shuffle the work order. A fixed ordering is a strong behavioural
++	// fingerprint shared by every installation of this client.
++	shuffleWorkItems(workItems)
++
+ 	// Don't start more threads than files to process
+ 	numWorkers := min(opts.Threads, len(workItems))
+ 
+@@ -707,6 +712,15 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem,
+ 	}
+ 
+ 	for item := range workChan {
++		// Randomised pause before each upload so the request pattern does
++		// not look machine generated. Configurable, set 0 to disable.
++		if d := interUploadDelay(); d > 0 {
++			select {
++			case <-cancel:
++				return
++			case <-time.After(d):
++			}
++		}
+ 		select {
+ 		case <-cancel:
+ 			m.reporter.ThreadStatus(ThreadStatus{
+diff --git a/go.mod b/go.mod
+index 0209d09..817e0c6 100644
+--- a/go.mod
++++ b/go.mod
+@@ -21,6 +21,7 @@ require (
+ 
+ require (
+ 	github.com/adrg/xdg v0.5.3 // indirect
++	github.com/andybalholm/brotli v1.0.6 // indirect
+ 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
+ 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
+ 	github.com/charmbracelet/harmonica v0.2.0 // indirect
+@@ -38,6 +39,7 @@ require (
+ 	github.com/godbus/dbus/v5 v5.2.2 // indirect
+ 	github.com/google/uuid v1.6.0 // indirect
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
++	github.com/klauspost/compress v1.18.3 // indirect
+ 	github.com/knadh/koanf/maps v0.1.3 // indirect
+ 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
+ 	github.com/mattn/go-colorable v0.1.15 // indirect
+@@ -50,6 +52,7 @@ require (
+ 	github.com/muesli/cancelreader v0.2.2 // indirect
+ 	github.com/muesli/termenv v0.16.0 // indirect
+ 	github.com/ncruces/go-strftime v1.0.0 // indirect
++	github.com/refraction-networking/utls v1.8.2 // indirect
+ 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+ 	github.com/rivo/uniseg v0.4.7 // indirect
+ 	github.com/xo/terminfo v1.2.0 // indirect
+diff --git a/go.sum b/go.sum
+index 858f28e..5bc8b4e 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,5 +1,7 @@
+ github.com/adrg/xdg v0.5.3 h1:xRnxJXne7+oWDatRhR1JLnvuccuIeCoBu2rtuLqQB78=
+ github.com/adrg/xdg v0.5.3/go.mod h1:nlTsY+NNiCBGCK2tpm09vRqfVzrc2fLmXGpBLF0zlTQ=
++github.com/andybalholm/brotli v1.0.6 h1:Yf9fFpf49Zrxb9NlQaluyE92/+X7UVHlhMNJN2sxfOI=
++github.com/andybalholm/brotli v1.0.6/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHGRSepvi9Eig=
+ github.com/aymanbagabas/go-osc52/v2 v2.0.1 h1:HwpRHbFMcZLEVr42D4p7XBqjyuxQH5SMiErDT4WkJ2k=
+ github.com/aymanbagabas/go-osc52/v2 v2.0.1/go.mod h1:uYgXzlJ7ZpABp8OJ+exZzJJhRNQ2ASbcXHWsFqH8hp8=
+ github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12 h1:C34LW7dhWgjAaAOdNB8z2UCyJsXDjC6UTILljHuqOlI=
+@@ -55,6 +57,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
+ github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
+ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
+ github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
++github.com/klauspost/compress v1.18.3 h1:9PJRvfbmTabkOX8moIpXPbMMbYN60bWImDDU7L+/6zw=
++github.com/klauspost/compress v1.18.3/go.mod h1:R0h/fSBs8DE4ENlcrlib3PsXS61voFxhIs2DeRhCvJ4=
+ github.com/knadh/koanf/maps v0.1.3 h1:P1z7EvTqdFBrPYbzSvorvrpib+sjkUMxf0FVvA5NKK4=
+ github.com/knadh/koanf/maps v0.1.3/go.mod h1:npD/QZY3V6ghQDdcQzl1W4ICNVTkohC8E73eI2xW4yI=
+ github.com/knadh/koanf/parsers/yaml v1.1.1 h1:u70vV5IyaM0HvONh8HoqBC97oTgO33KcpZbTLiKVinU=
+@@ -91,6 +95,8 @@ github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOF
+ github.com/ncruces/go-strftime v1.0.0/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
+ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
++github.com/refraction-networking/utls v1.8.2 h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=
++github.com/refraction-networking/utls v1.8.2/go.mod h1:jkSOEkLqn+S/jtpEHPOsVv/4V4EVnelwbMQl4vCWXAM=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
+ github.com/rivo/uniseg v0.4.7 h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index e628d20..e7c1382 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -37,7 +37,7 @@ func IsCLIInvocation(args []string) bool {
+ 		case strings.HasPrefix(arg, "-"):
+ 			return false
+ 		default:
+-			return slices.Contains([]string{"upload", "credentials", "creds", "help", "version"}, arg)
++			return slices.Contains([]string{"upload", "credentials", "creds", "identity", "help", "version"}, arg)
+ 		}
+ 	}
+ 	return false
+@@ -79,7 +79,7 @@ func newRootCommand(info Info) *cobra.Command {
+ 	}
+ 	root.SetVersionTemplate("gotohp v{{.Version}}\n")
+ 	root.PersistentFlags().StringP("config", "c", "", "path to config file")
+-	root.AddCommand(newUploadCommand(), newCredentialsCommand(), &cobra.Command{
++	root.AddCommand(newUploadCommand(), newCredentialsCommand(), newIdentityCommand(), &cobra.Command{
+ 		Use:   "version",
+ 		Short: "Show version information",
+ 		Args:  cobra.NoArgs,
+diff --git a/internal/cli/credentials.go b/internal/cli/credentials.go
+index 7414cb1..23c7a59 100644
+--- a/internal/cli/credentials.go
++++ b/internal/cli/credentials.go
+@@ -66,6 +66,7 @@ shell history and process listings.`,
+ 
+ 	cmd.AddCommand(
+ 		add,
++		newNormalizeCredentialCommand(),
+ 		&cobra.Command{
+ 			Use:     "remove <email>",
+ 			Aliases: []string{"rm"},
+diff --git a/internal/cli/credentials_normalize.go b/internal/cli/credentials_normalize.go
+new file mode 100644
+index 0000000..d6b260d
+--- /dev/null
++++ b/internal/cli/credentials_normalize.go
+@@ -0,0 +1,47 @@
++package cli
++
++import (
++	"fmt"
++
++	"app/core"
++
++	"github.com/spf13/cobra"
++)
++
++// newNormalizeCredentialCommand rewrites the identity-bearing parameters of the
++// stored credentials so they agree with the active identity profile.
++func newNormalizeCredentialCommand() *cobra.Command {
++	var dryRun bool
++	cmd := &cobra.Command{
++		Use:   "normalize",
++		Short: "Align stored credentials with the active device identity",
++		Long: `Align stored credentials with the active device identity.
++
++Credentials created by upstream carry hard-coded values (device_country=us,
++lang=en_US, sdk_version=33). Those are sent to Google on every token refresh,
++so they are a shared fingerprint and can contradict the emulated device
++(sdk_version=33 cannot be a first-generation Pixel).
++
++This command rewrites only those identity-bearing parameters. The Token,
++androidId, Email and signatures are preserved, so no re-authentication is
++needed. The config file is backed up before writing.`,
++		Args: cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			report, err := core.NormalizeStoredCredentials(dryRun)
++			if err != nil {
++				return fmt.Errorf("failed to normalize credentials: %w", err)
++			}
++			for _, line := range report {
++				fmt.Println("  " + line)
++			}
++			if dryRun {
++				fmt.Println("\n(dry run: nothing written. Drop --dry-run to apply.)")
++			} else {
++				fmt.Println("\nDone.")
++			}
++			return nil
++		},
++	}
++	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would change without writing")
++	return cmd
++}
+\ No newline at end of file
+diff --git a/internal/cli/identity.go b/internal/cli/identity.go
+new file mode 100644
+index 0000000..850e404
+--- /dev/null
++++ b/internal/cli/identity.go
+@@ -0,0 +1,156 @@
++package cli
++
++import (
++	"fmt"
++	"math/rand"
++	"sort"
++	"time"
++
++	"app/core"
++
++	"github.com/spf13/cobra"
++)
++
++func newIdentityCommand() *cobra.Command {
++	cmd := &cobra.Command{
++		Use:   "identity",
++		Short: "Show or generate the emulated device identity used for uploads",
++		Long: `Show the device identity this installation presents to Google Photos.
++
++Upstream hard-codes one Pixel profile, so every installation looks identical on
++the wire. This build resolves the identity from (in order of precedence):
++  1. environment variables (GOTOHP_DEVICE_MODEL, GOTOHP_BUILD, ...)
++  2. identity.profile stored next to the config file
++  3. built-in defaults`,
++		Args: cobra.NoArgs,
++		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++			return core.LoadConfig(configPath)
++		},
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++
++			stored, _ := core.LoadProfile(configPath)
++			effective := core.CurrentIdentity()
++
++			fmt.Println("Effective identity (what Google actually sees):")
++			fmt.Printf("  model          : %s\n", effective.Model)
++			fmt.Printf("  make           : %s\n", effective.Make)
++			fmt.Printf("  android        : %s (API %s)\n", effective.AndroidVersion, effective.AndroidAPI)
++			fmt.Printf("  build          : %s\n", effective.Build)
++			fmt.Printf("  cronet         : %s\n", effective.CronetVersion)
++			fmt.Printf("  client version : %d\n", effective.ClientVersion)
++			fmt.Printf("  language       : %s\n", effective.Language)
++			fmt.Printf("  auth UA        : %s\n", effective.AuthUserAgent)
++			fmt.Printf("  tls fingerprint: %s\n", effective.TLSFingerprint)
++			fmt.Printf("  saver model    : %s\n", effective.SaverModel)
++			fmt.Printf("  quota model    : %s\n", effective.QuotaModel)
++
++			path := core.ProfilePath(configPath)
++			if stored != nil && stored.Model != "" {
++				fmt.Printf("\nStored profile  : %s\n", path)
++				fmt.Printf("  %s\n", stored.Describe())
++				if stored.Seed != 0 {
++					fmt.Printf("  seed=%d created_at=%s\n", stored.Seed, stored.CreatedAt)
++				}
++			} else {
++				fmt.Printf("\nStored profile  : none (%s)\n", path)
++				fmt.Println("  Using built-in defaults. Run 'identity generate' to pin a unique one.")
++			}
++			return nil
++		},
++	}
++
++	var (
++		seed  int64
++		model string
++		tls   string
++		lang  string
++		force bool
++	)
++
++	gen := &cobra.Command{
++		Use:   "generate",
++		Short: "Generate a new unique device identity and store it next to the config",
++		Args:  cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, _ []string) error {
++			configPath, _ := cmd.Flags().GetString("config")
++			path := core.ProfilePath(configPath)
++
++			if !force {
++				if existing, _ := core.LoadProfile(configPath); existing != nil && existing.Model != "" {
++					return fmt.Errorf(
++						"%s already exists (model=%s). Use --force to overwrite",
++						path, existing.Model,
++					)
++				}
++			}
++
++			if tls != "" && !core.TLSProfileAvailable(tls) {
++				return fmt.Errorf("unknown TLS fingerprint profile: %s", tls)
++			}
++			if model != "" && model != "Pixel" && model != "Pixel XL" {
++				return fmt.Errorf("refusing model %q: only first-generation Pixel devices keep the quota waiver", model)
++			}
++
++			s := seed
++			if s == 0 {
++				s = time.Now().UnixNano()
++			}
++			rnd := rand.New(rand.NewSource(s))
++
++			profile := core.RandomIdentity(rnd, model)
++			if tls != "" {
++				profile.TLSFingerprint = tls
++			}
++			if lang != "" {
++				profile.Language = lang
++			}
++
++			if err := core.SaveProfile(configPath, profile); err != nil {
++				return fmt.Errorf("failed to write profile: %w", err)
++			}
++
++			fmt.Printf("Wrote %s\n", path)
++			fmt.Printf("  seed : %d\n", s)
++			fmt.Printf("  %s\n", profile.Describe())
++			fmt.Println("\nThis identity is now used by every upload from this installation.")
++			return nil
++		},
++	}
++	gen.Flags().Int64Var(&seed, "seed", 0, "deterministic seed (0 picks a random one)")
++	gen.Flags().StringVar(&model, "model", "", "force a device model: Pixel or Pixel XL")
++	gen.Flags().StringVar(&tls, "tls", "", "force a TLS fingerprint profile, e.g. chrome_133")
++	gen.Flags().StringVar(&lang, "lang", "", "force the Accept-Language value, e.g. zh-CN")
++	gen.Flags().BoolVar(&force, "force", false, "overwrite an existing identity.profile")
++
++	profiles := &cobra.Command{
++		Use:   "profiles",
++		Short: "List all supported TLS fingerprint profiles",
++		Args:  cobra.NoArgs,
++		RunE: func(*cobra.Command, []string) error {
++			all := []string{
++				"chrome", "chrome_133", "chrome_131", "chrome_120", "chrome_115",
++				"chrome_106", "chrome_102", "chrome_100", "chrome_96", "chrome_87",
++				"firefox", "firefox_120", "safari", "edge", "android", "ios", "off",
++			}
++			sort.Strings(all)
++			fmt.Println("TLS fingerprint profiles:")
++			for _, p := range all {
++				mark := "  "
++				for _, q := range core.PlausibleTLSProfiles {
++					if p == q {
++						mark = "* "
++					}
++				}
++				fmt.Printf("  %s%s\n", mark, p)
++			}
++			fmt.Println("\n  * = plausible for an Android/Cronet client (used by 'identity generate')")
++			fmt.Println("  'off' disables TLS fingerprint emulation entirely")
++			return nil
++		},
++	}
++
++	cmd.AddCommand(gen, profiles)
++	return cmd
++}
+\ No newline at end of file

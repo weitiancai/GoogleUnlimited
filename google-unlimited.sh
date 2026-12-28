@@ -10,9 +10,22 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB="$SCRIPT_DIR/gphotos.db"
 PID_FILE="$SCRIPT_DIR/.watcher.pid"
+UPLOAD_LOCK_DIR="$SCRIPT_DIR/.upload_locks"
 SERVICE_NAME="google-unlimited.service"
 USER_SYSTEMD_DIR="$HOME/.config/systemd/user"
 OS="${OS:-$(uname -s)}"
+
+# Startup default proxy (always 7897 unless proxy.conf says otherwise).
+# The launchd plist bakes THIS value, so a temporary ACTIVE override in
+# proxy.conf never changes what a fresh startup uses.
+GU_PROXY_DEFAULT="http://127.0.0.1:7897"
+if [ -f "$SCRIPT_DIR/proxy-lib.sh" ]; then
+    # shellcheck source=proxy-lib.sh
+    . "$SCRIPT_DIR/proxy-lib.sh"
+    _pd="$(proxy_conf_get "$SCRIPT_DIR/proxy.conf" DEFAULT_GU_PROXY)"
+    [ -n "$_pd" ] && GU_PROXY_DEFAULT="$_pd"
+    unset _pd
+fi
 
 # Terminal Colors
 CYAN='\033[0;36m'
@@ -412,6 +425,37 @@ run_gotohp() {
         echo -e "${RED}[ERROR] Binary integrity verification failed for $bin. Aborting execution.${NC}" >&2
         exit 1
     fi
+    # Re-resolve the proxy on every call.
+    #
+    # proxy.conf is the single source of truth:
+    #   GU_PROXY env > proxy.conf ACTIVE_GU_PROXY > proxy.conf DEFAULT_GU_PROXY > 7897
+    # Because it is read here (not once at startup), proxy-pick.sh can switch
+    # the upload proxy and the very next upload picks it up -- no watcher
+    # restart, no 10-minute Phase 1 rescan.
+    #
+    # proxy_pick_working() additionally checks that the preferred proxy can
+    # actually reach Google right now. The Clash H2 node flaps (observed:
+    # several minutes of TLS handshake failures to every Google host), and a
+    # dead proxy would stall the whole batch -- so fall back when it happens.
+    local eff_proxy="" want_proxy=""
+    if [ -f "$SCRIPT_DIR/proxy-lib.sh" ]; then
+        # shellcheck source=proxy-lib.sh
+        . "$SCRIPT_DIR/proxy-lib.sh"
+        want_proxy="$(proxy_effective "$SCRIPT_DIR")"
+        eff_proxy="$(proxy_pick_working "$SCRIPT_DIR")"
+    fi
+    if [ -z "$eff_proxy" ]; then
+        eff_proxy="${GU_PROXY:-http://127.0.0.1:7897}"
+    fi
+    if [ -n "$want_proxy" ] && [ "$eff_proxy" != "$want_proxy" ]; then
+        write_log "Proxy $want_proxy unreachable to Google - using fallback $eff_proxy" "WARN"
+    fi
+    export HTTP_PROXY="$eff_proxy"
+    export HTTPS_PROXY="$eff_proxy"
+    export http_proxy="$eff_proxy"
+    export https_proxy="$eff_proxy"
+    export NO_PROXY="localhost,127.0.0.1,::1,*.local"
+    export no_proxy="$NO_PROXY"
     local cmd=("$bin")
     if [ -f "$SCRIPT_DIR/gotohp.config" ]; then
         cmd+=("--config" "$SCRIPT_DIR/gotohp.config")
@@ -1088,9 +1132,9 @@ do_enable_startup() {
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HTTPS_PROXY</key>
-        <string>${GU_PROXY:-http://127.0.0.1:7897}</string>
+        <string>${GU_PROXY_DEFAULT:-http://127.0.0.1:7897}</string>
         <key>HTTP_PROXY</key>
-        <string>${GU_PROXY:-http://127.0.0.1:7897}</string>
+        <string>${GU_PROXY_DEFAULT:-http://127.0.0.1:7897}</string>
         <key>NO_PROXY</key>
         <string>localhost,127.0.0.1,::1,*.local</string>
     </dict>
@@ -1276,6 +1320,72 @@ wait_for_file_ready() {
     return 1
 }
 
+# In-flight guard: returns 0 when another uploader is already handling this
+# exact path right now.
+#
+# The Phase 2 fswatch branch and the periodic sweep branch are two independent
+# entry points into invoke_upload. A file that was just moved into a watched
+# directory is reported by fswatch immediately, and the next sweep sees the
+# same path a few minutes later. is_uploaded() only knows about files that
+# finished, so without this guard both branches start an upload for the same
+# path: the content lands in the album twice and the link bandwidth is split
+# between two identical copies.
+upload_in_flight() {
+    local fpath="$1"
+    local pid cmd
+    for pid in $(pgrep -f "gotohp" 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+        case "$cmd" in
+            *"$fpath"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Atomic per-file upload lock.
+#
+# upload_in_flight() alone is not enough: the fswatch branch and the sweep
+# branch can reach the same file within the same second, both see "no upload
+# running" and both start one - the same content then lands in the album
+# twice. A directory creation is atomic, so exactly one branch wins the
+# mkdir and the other one skips the file.
+#
+# The lock records the calling shell's PID. That shell exits as soon as
+# invoke_upload returns, so a lock left behind by a killed uploader is
+# detected as stale (owner PID gone) and cleaned up by the next attempt.
+claim_upload_slot() {
+    local fpath="$1"
+    local key owner lock
+    key="$(printf '%s' "$fpath" | shasum 2>/dev/null | cut -c1-16)"
+    [ -z "$key" ] && return 1
+    mkdir -p "$UPLOAD_LOCK_DIR" 2>/dev/null || return 1
+    lock="$UPLOAD_LOCK_DIR/$key.lock"
+    if mkdir "$lock" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lock/pid" 2>/dev/null || true
+        return 0
+    fi
+    owner=""
+    [ -f "$lock/pid" ] && owner="$(cat "$lock/pid" 2>/dev/null)"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+        return 1
+    fi
+    # stale lock from a killed uploader: reclaim it
+    rm -rf "$lock" 2>/dev/null || true
+    mkdir "$lock" 2>/dev/null || return 1
+    printf '%s\n' "$$" > "$lock/pid" 2>/dev/null || true
+    return 0
+}
+
+release_upload_slot() {
+    local fpath="$1"
+    local key lock
+    key="$(printf '%s' "$fpath" | shasum 2>/dev/null | cut -c1-16)"
+    [ -z "$key" ] && return
+    lock="$UPLOAD_LOCK_DIR/$key.lock"
+    rm -rf "$lock" 2>/dev/null || true
+}
+
 invoke_upload() {
     local fpath="$1"
     if [ -d "$fpath" ]; then
@@ -1309,6 +1419,18 @@ invoke_upload() {
         return
     fi
 
+    # Another uploader is already transferring this exact file: skip it so the
+    # same content is not uploaded twice. The atomic lock is what actually
+    # decides the race between the fswatch branch and the sweep branch.
+    if upload_in_flight "$fpath"; then
+        write_log "Upload already in flight, skipping duplicate: $fname" "INFO"
+        return
+    fi
+    if ! claim_upload_slot "$fpath"; then
+        write_log "Upload slot taken by another branch, skipping: $fname" "INFO"
+        return
+    fi
+
     echo ""
     echo "[$(date '+%H:%M:%S')] Detected  : $fname (${size_mb} MB)"
     echo "             Path      : $fpath"
@@ -1319,6 +1441,7 @@ invoke_upload() {
     escaped_path="$(escape_sqlite_literal "$fpath")"
 
     if [ $status -eq 2 ]; then
+        release_upload_slot "$fpath"
         remove_retry "$fpath"
         return
     elif [ $status -eq 1 ]; then
@@ -1330,6 +1453,7 @@ EOF
         [ -z "$prev" ] && prev=0
         write_log "File still downloading/locked ($fname) - remaining in queue." "WARN"
         save_retry "$fpath" "$prev"
+        release_upload_slot "$fpath"
         return
     fi
 
@@ -1620,6 +1744,10 @@ EOF
             save_retry "$fpath" "$attempts"
         fi
     fi
+
+    # Release the per-file slot so the other branch can pick the file up if
+    # this attempt failed.
+    release_upload_slot "$fpath"
 }
 
 # shellcheck disable=SC2120
