@@ -673,6 +673,40 @@ INSERT OR REPLACE INTO retry_queue(path, attempts, last_attempt) VALUES ('$escap
 EOF
 }
 
+# 上传成功后删本地副本，释放磁盘。
+#
+# 为什么不直接用 gotohp 的 --delete：
+#   gotohp 会在上传成功后立刻删文件，而 save_upload 是之后才调的 —— 那时文件已经
+#   不在了，compute_content_hash 返回空，台账里会留下 content_hash 为空、
+#   file_mtime 为 0 的记录，跨机「异路径同名同大小」去重就失效了。
+#   所以顺序必须是：上传 → 记库 → 删文件。
+#
+# 这里是**永久删除**（不进回收站）：副本的意义就是占着磁盘，进了回收站空间并不会
+# 释放，下一批切分照样会撞上空间不足。删之前一律先用 uploads 表确认它真的传完了。
+delete_after_upload() {
+    local fpath="$1"
+    local fsize="${2:-0}"
+    [ "${GU_DELETE_AFTER_UPLOAD:-1}" = "1" ] || return 0
+    [ -f "$fpath" ] || return 0
+    if ! [[ "$fsize" =~ ^[0-9]+$ ]]; then
+        fsize=0
+    fi
+    local escaped_path
+    escaped_path="$(escape_sqlite_literal "$fpath")"
+    # 必须能在 uploads 表里查到、且大小一致，才允许删
+    local rec
+    rec="$(sqlite3 "$DB" <<EOF 2>/dev/null || true
+SELECT file_size FROM uploads WHERE path = '$escaped_path' LIMIT 1;
+EOF
+)"
+    [ -n "$rec" ] || return 0
+    if [ "$fsize" -gt 0 ] && [ "$rec" -gt 0 ] && [ "$rec" -ne "$fsize" ]; then
+        return 0
+    fi
+    rm -f "$fpath" 2>/dev/null || true
+    return 0
+}
+
 remove_retry() {
     local fpath="$1"
     local escaped_path
@@ -1700,6 +1734,11 @@ EOF
         fi
         write_log "SUCCESS | $fname ($total_formatted $unit_name in ${duration}s$avg_speed)" "OK"
         save_upload "$fpath" "$mkey" "$fname" "$size_bytes"
+        # 上传成功后删本地副本。
+        # 顺序很关键：先 save_upload 记库（拿到 content_hash / file_mtime），再删文件。
+        # 反过来（给 gotohp 加 --delete）会让 gotohp 先删掉文件，save_upload 随后算不出
+        # 哈希，台账里留下 content_hash 为空的记录，跨机「异路径同名同大小」去重就废了。
+        delete_after_upload "$fpath" "$size_bytes"
     else
         if [ "$timed_out" -eq 1 ]; then
             if [ "$stall_reason" = "stall" ]; then
