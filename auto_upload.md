@@ -44,6 +44,7 @@
 | WATCHER 启动 | `C:\Users\17119\GoogleUnlimited\GoogleUnlimited.bat silent` |
 | **上传日志（真实来源）** | `C:\Users\17119\GoogleUnlimited\gphotos.db` → 表 `logs` |
 | 上传结果台账 | `C:\Users\17119\GoogleUnlimited\gphotos.db` → 表 `uploads` |
+| **下载完整性扫描** | `scan-download-status.py`（仓库根目录，§3.4 用） |
 | 实时上传进度 | `%TEMP%\gotohp-progress-*.json`（每个上传进程一个，用完即删） |
 
 **两版 split 的差别**：默认版只认 `.mp4`；后备版支持 `mp4/mkv/avi/wmv/mov/ts/mpg`，参数（目录、大小、`--recursive`、`--dry-run`、`--keep-source`）完全一致。Step 2 会先探测扩展名再选。**后备版是自包含的一对**：`split_folder.py` 会从自己所在目录 `import mp4split`，所以 `media-pipeline\split\` 下的 `split_folder.py` 和 `mp4split.py` 必须一起用。
@@ -169,6 +170,46 @@ Get-Content 'C:\Users\17119\GoogleUnlimited\watcher_state.json' -Encoding UTF8 -
 ```
 
 拉起后 `phase` 会先变成 `scanning`（Phase 1 启动全量扫描，实测约 900 个文件），扫完才转 `watching`（Phase 2 实时监听）。**中途移入的文件两条路都覆盖**：全量扫描会捡到，实时事件也会捡到。
+
+### 3.4 ⚠️ 源文件是否已下载完整（磁力 / 迅雷目录必查）
+
+给一个**下载目录**（迅雷磁力下载的落盘目录，macOS 上实测是 `~/Movies`）时，Step 0 必须先分清
+哪些文件下完了、哪些还在下。**没下完就跑切分，切出来的是残片；而且 §2 铁律 4 默认永久删除原文件，
+会把还没下完的内容直接弄丢。**
+
+判定用三个独立信号，逐级加严（工具：`scan-download-status.py`）：
+
+| # | 信号 | 判据 |
+|---|---|---|
+| 1 | **种子元数据** | 迅雷把种子存成 `.<批次>/.magent_<uuid>.torrent`，`info.files[].length` 是每个文件的应有字节数。磁盘大小 == 声明长度 ⇒ 字节完整 |
+| 2 | **客户端自报进度** | 同目录 `.*.js`：小文件是明文 JSON `{"subinfo1":{"checkedsize":N,"dlsize":N}}`；大文件是 base64 包装的 JSON，含 `FileSize` + `rqWrited`（区间列表，元素是 `[起始偏移, 长度]`） |
+| 3 | **分片哈希校验** | `info.pieces` 是每 piece length 字节的 SHA-1 串接。**逐块重算比对**——这才是下载器判"下完了"的同一把尺子，字节数对上也不代表内容对 |
+
+**判定以「主片」为准，不要看总量。** 种子常带广告/推广伴随文件（`javcall.com.mp4`、
+`18+游戏大全...mp4`、地址 txt 等），客户端往往只抓主片，这些伴随文件永远下不来——
+用"全部文件齐了"当完成条件，会把早就下完主片的批次永远判成"没下完"。
+
+macOS 命令：
+
+```bash
+python3 scan-download-status.py --dir ~/Movies                 # 扫描并分类
+python3 scan-download-status.py --dir ~/Movies --verify-pieces # 追加分片哈希校验（最硬的一道）
+python3 scan-download-status.py --dir ~/Movies --complete-only # 只列可入库的批次
+```
+
+输出的批次状态：
+
+| 状态 | 含义 | 处理 |
+|---|---|---|
+| `✅ 完成` | 主片字节数与种子一致 + 容器可解析（+ 分片哈希全对） | **可以走 Step 1–3** |
+| `⏳ 下载中` | 主片还在增长 | 等，别动 |
+| `⬜ 未开始` | 主片还没落盘 | 等，别动 |
+| `📦 已入库` | 已按流程切分上传过（查 `uploads` 表 + `manifests/` 区分"已处理"和"未开始"） | 跳过 |
+| `⚠️ 待确认` | 字节完整但容器解析失败 / 分片哈希不符 | 停下来报给用户 |
+
+> **迅雷的下载临时文件**：迅雷在写盘前会先建随机名的临时文件（权限 `600`，如
+> `Tz9ZK3Ajj8n_K6Tr.mp4`），这些**不是**完整影片。若它们落进 `watch_dirs.txt` 里的目录，
+> watcher 会当成正常影片传上云。导入前用扫描器确认目录里没有这种文件。
 
 ---
 
@@ -483,6 +524,7 @@ for r in con.execute("SELECT timestamp, level, message FROM logs ORDER BY id DES
 | 上传完成 | SQLite `uploads` | 记录数 = 片段总数（见下） |
 | **上传期间** | §5.4 核对脚本（重复跑） | 片段数只减不增；减少的必须是已 SUCCESS 的那批 |
 | 源目录 | `Get-ChildItem -Force` | 只剩非视频文件；无 `.mp4split_tmp`；无视频 |
+| **Step 0** | **§3.4 下载完整性** | 源文件状态 = `✅ 完成`（字节数对种子 + 容器可解析 + 分片哈希全对）；下载中的文件一个都不能碰 |
 
 **统计本批次已上传完成数**（最准的验收口径）：
 
@@ -587,6 +629,7 @@ print("本批次已上传完成: %d" % n)
 | 路径分隔 / 裁剪 | `\` / `rstrip('\')` | `/` / **`rstrip('/\\')`** |
 | 给脚本喂路径的 BOM 陷阱 | 有（§4.2） | **没有**，bash 管道用 `printf` 即可 |
 | 上传代理 | 系统代理 | **必须走 `http://127.0.0.1:7897`** |
+| 下载完整性扫描 | 无此步 | **`python3 scan-download-status.py --dir ~/Movies --verify-pieces`**（§3.4）；迅雷落盘目录是 `~/Movies` |
 
 ### 12.2 坑 1：Phase 2 与 sweep 会把同一个文件上传两次
 
