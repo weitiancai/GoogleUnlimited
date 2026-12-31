@@ -1490,7 +1490,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 
         # 2. Database check for exact path (indexed PRIMARY KEY lookup on cache miss)
         $exactDb = Invoke-SqliteQuery -DataSource $script:DB `
-            -Query "SELECT file_size, content_hash FROM uploads WHERE path = @p LIMIT 1" `
+            -Query "SELECT file_size, content_hash, uploaded_at FROM uploads WHERE path = @p LIMIT 1" `
             -SqlParameters @{ p = $filePath } -ErrorAction SilentlyContinue
 
         if ($exactDb) {
@@ -1501,9 +1501,22 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 return $false
             }
             if ($prevHash) {
-                $curHash = Get-FileHashSafe $filePath
-                if ($curHash -and $curHash -ne $prevHash) {
-                    return $false
+                # 文件的上传时间不早于它的最后修改时间 -> 上传之后没人动过它 ->
+                # 库里记的哈希仍然成立，不必再把整个文件重算一遍 SHA-256。
+                # 大批量下这一步会拖住启动扫描（1188 段 x 470MB ≈ 16 分钟），
+                # 只有确实被改动过的文件才重算。
+                $trustStoredHash = $false
+                if ($exactDb.uploaded_at) {
+                    try {
+                        $uploadedAt = [datetime]::Parse([string]$exactDb.uploaded_at)
+                        $trustStoredHash = ($fi.LastWriteTime -le $uploadedAt)
+                    } catch { $trustStoredHash = $false }
+                }
+                if (-not $trustStoredHash) {
+                    $curHash = Get-FileHashSafe $filePath
+                    if ($curHash -and $curHash -ne $prevHash) {
+                        return $false
+                    }
                 }
             }
             # Cache the verified path in LRU cache so subsequent sweeps hit memory
@@ -1690,6 +1703,16 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
+            # The engine writes UTF-8. Without an explicit encoding the
+            # redirect decoder follows the console code page, so on a Chinese
+            # Windows (GBK/936) the path in the JSON comes back as mojibake
+            # and the result lookup by path silently misses -> every upload
+            # is reported as "the upload engine reported no result" even
+            # though the engine uploaded the file successfully.
+            try {
+                $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+                $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            } catch {}
 
             $proc = [System.Diagnostics.Process]::Start($psi)
             $script:currentUploadProc = $proc
@@ -2062,6 +2085,13 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
+            # 显式指定 UTF-8：引擎输出是 UTF-8，若跟随控制台代码页（中文
+            # Windows 是 GBK/936），JSON 里的路径会解成乱码，按路径查结果
+            # 必然落空 -> 上传其实成功了却被记成 "engine reported no result"。
+            try {
+                $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+                $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            } catch {}
 
             $proc = [System.Diagnostics.Process]::Start($psi)
             $script:currentUploadProc = $proc

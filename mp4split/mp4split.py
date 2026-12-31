@@ -273,6 +273,26 @@ def split_fast(src: Path, probe: Probe, target: int, out_dir: Path,
     if not parts:
         raise RuntimeError("ffmpeg 执行完但没有产出分段文件")
 
+    # 少数文件的 ELST（编辑列表）是坏的：ffmpeg 解析到它就直接放弃，
+    # 结果只切出 1 段也算"成功"。忽略编辑列表重试一次就能正常切分。
+    if len(parts) < 2:
+        retry = list(cmd)
+        idx = retry.index("-i")
+        retry[idx:idx + 1] = ["-ignore_editlist", "1", "-i"]
+        first = parts[0]
+        backup = first.with_name("_keep_first" + first.suffix)
+        first.replace(backup)
+        p2 = run(retry, timeout=None)
+        new_parts = sorted(out_dir.glob("seg_*.mp4"))
+        if p2.returncode == 0 and len(new_parts) >= 2:
+            backup.unlink(missing_ok=True)
+            parts = new_parts
+            print("  注意：原文件的编辑列表(ELST)损坏，已忽略编辑列表重新切分")
+        else:
+            for junk in sorted(out_dir.glob("seg_*.mp4")):
+                junk.unlink(missing_ok=True)
+            backup.replace(first)
+
     finals = []
     for i, part in enumerate(parts, start=1):
         dst = out_dir / pattern.format(stem=src.stem, n=i, index=i)

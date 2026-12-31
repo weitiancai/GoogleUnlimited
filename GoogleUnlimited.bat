@@ -45,10 +45,12 @@ echo   [8] Manage Watched Folders (Add/List custom folders)
 echo   [9] Manage Google Accounts (List/Switch account)
 echo   [10] Force Re-scan ^& Sync All Media
 echo   [11] Check / Update Application (Keep configs safe)
+echo   [12] Show Queue: current upload + pending files
+echo   [13] Upload Watchdog (Bark push every 12h)
 echo   [0] Exit
 echo ==========================================================
 set "choice="
-set /p "choice=Select an option [1-11, Default: 1]: "
+set /p "choice=Select an option [1-13, Default: 1]: "
 if "%choice%"=="" set "choice=1"
 if "%choice%"=="1" goto run_watcher
 if "%choice%"=="2" goto run_silent
@@ -62,6 +64,7 @@ if "%choice%"=="9" goto manage_account
 if "%choice%"=="10" goto force_resync
 if "%choice%"=="11" goto update_app
 if "%choice%"=="12" goto pending_queue
+if "%choice%"=="13" goto run_watchdog
 if "%choice%"=="0" exit /b 0
 echo Invalid option.
 timeout /t 2 >nul 2>&1 || ping -n 3 127.0.0.1 >nul
@@ -102,8 +105,13 @@ if /i "%arg%"=="10" goto force_resync
 if /i "%arg%"=="update" goto update_app
 if /i "%arg%"=="upgrade" goto update_app
 if /i "%arg%"=="11" goto update_app
+if /i "%arg%"=="watchdog" goto run_watchdog
+if /i "%arg%"=="watchdog-install" goto run_watchdog_install
+if /i "%arg%"=="watchdog-uninstall" goto run_watchdog_uninstall
+if /i "%arg%"=="watchdog-status" goto run_watchdog_status
+if /i "%arg%"=="13" goto run_watchdog
 echo Unknown argument: %arg%
-echo Usage: GoogleUnlimited.bat [watch^|silent^|status^|logs^|enable^|disable^|stop^|dirs^|account^|resync^|update]
+echo Usage: GoogleUnlimited.bat [watch^|silent^|status^|logs^|enable^|disable^|stop^|dirs^|account^|resync^|update^|watchdog]
 exit /b 1
 
 :run_watcher
@@ -254,5 +262,34 @@ exit /b %ERRORLEVEL%
 :update_app
 if "%IS_MENU%"=="1" cls
 %PS_CMD% -File "%~dp0WatchAndUpload.ps1" -UpdateApp
+if "%IS_MENU%"=="1" (pause & goto menu)
+exit /b %ERRORLEVEL%
+
+rem ---------------------------------------------------------------
+rem  Upload watchdog (Bark push) - delegate to Watchdog.bat
+rem  Keep this file ASCII-only: cmd.exe reads .bat with the system
+rem  ANSI code page, so UTF-8 Chinese comments break the parser.
+rem ---------------------------------------------------------------
+:run_watchdog
+if "%IS_MENU%"=="1" cls
+call "%~dp0Watchdog.bat" push
+if "%IS_MENU%"=="1" (pause & goto menu)
+exit /b %ERRORLEVEL%
+
+:run_watchdog_install
+if "%IS_MENU%"=="1" cls
+call "%~dp0Watchdog.bat" install %2 %3 %4
+if "%IS_MENU%"=="1" (pause & goto menu)
+exit /b %ERRORLEVEL%
+
+:run_watchdog_uninstall
+if "%IS_MENU%"=="1" cls
+call "%~dp0Watchdog.bat" uninstall
+if "%IS_MENU%"=="1" (pause & goto menu)
+exit /b %ERRORLEVEL%
+
+:run_watchdog_status
+if "%IS_MENU%"=="1" cls
+call "%~dp0Watchdog.bat" status
 if "%IS_MENU%"=="1" (pause & goto menu)
 exit /b %ERRORLEVEL%

@@ -38,6 +38,7 @@ BASE = Path(r"C:\Users\17119\GoogleUnlimited")
 STATE_FILE = BASE / "watcher_state.json"
 LOG_FILE = BASE / "job_watch.log"
 MON_FILE = BASE / "monitor_state.json"
+DB_FILE = BASE / "gphotos.db"
 PS1 = BASE / "WatchAndUpload.ps1"
 PWSH = shutil.which("pwsh") or r"C:\Program Files\PowerShell\7\pwsh.exe"
 # 代理端口跟着 gotohp.config 走（默认 7897），可用环境变量覆盖
@@ -69,6 +70,57 @@ def disk_free_gb() -> float:
     return shutil.disk_usage("C:/").free / 1024 ** 3
 
 
+def db_log_age_min() -> float | None:
+    """SQLite logs 表里最新一条记录距今多少分钟。
+
+    关键：watcher 是 silent 后台模式时**不会**写 job_watch.log（Write-Log 写的是
+    SQLite 的 logs 表），所以用日志文件的 mtime 判断卡死会永远误判 STALL。
+    这个函数才是真实的活动信号。
+    """
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT MAX(timestamp) FROM logs").fetchone()
+        finally:
+            con.close()
+        ts = (row or [None])[0]
+        if not ts:
+            return None
+        return (datetime.now() - datetime.strptime(str(ts), "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def progress_file_age_min() -> float | None:
+    """上传进度文件距今多少分钟；没有进度文件说明当前没有上传在跑。
+
+    上传引擎每秒写一次进度文件，这是最灵敏的存活信号。
+
+    注意：%TEMP% 里会残留上一次崩溃的旧进度文件（可以几天前的老文件）。
+    只认 STALL_MIN 分钟以内的新鲜文件，否则会把"当前正好在两个文件之间"
+    误判成"13 天没动过"。
+    """
+    try:
+        import glob
+        import tempfile
+        best = None
+        for p in glob.glob(os.path.join(tempfile.gettempdir(), "gotohp-progress-*.json")):
+            try:
+                m = os.path.getmtime(p)
+            except OSError:
+                continue
+            if (time.time() - m) > STALL_MIN * 60:
+                continue          # 旧残留不算"当前在传"
+            if best is None or m > best:
+                best = m
+        if best is None:
+            return None
+        return (time.time() - best) / 60
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # ---------------------------------------------------------------- 状态读取
 
 def read_heartbeat() -> dict:
@@ -85,8 +137,45 @@ def read_heartbeat() -> dict:
 
 
 def read_last_progress() -> dict:
-    """从日志尾部提取最后一条进度条。"""
+    """当前上传进度。
+
+    优先读引擎写的进度文件（%TEMP%\\gotohp-progress-*.json），它带服务端确认的
+    字节数，silent 模式下日志文件是陈旧的，只能当兜底。
+    """
     out = {"line": "", "percent": None, "done_mb": None, "total_mb": None, "eta": ""}
+    try:
+        import glob
+        import tempfile
+        best = None
+        for p in glob.glob(os.path.join(tempfile.gettempdir(), "gotohp-progress-*.json")):
+            try:
+                m = os.path.getmtime(p)
+            except OSError:
+                continue
+            # 超过阈值没更新的进度文件是上次崩溃的残留，不算"当前在传"
+            if (time.time() - m) > STALL_MIN * 60:
+                continue
+            if best is None or m > best:
+                best = p
+        if best:
+            data = json.loads(Path(best).read_text(encoding="utf-8", errors="replace"))
+            files = data.get("files") or []
+            if files:
+                f0 = files[0]
+                done = float(f0.get("uploaded", 0))
+                total = float(f0.get("total", 0))
+                out.update(
+                    line=str(f0.get("file", "")),
+                    percent=round(done * 100.0 / total, 1) if total else None,
+                    done_mb=round(done / 1024 / 1024, 1),
+                    total_mb=round(total / 1024 / 1024, 1),
+                    eta="",
+                )
+                return out
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 兜底：从日志尾部提取最后一条进度条
     try:
         with LOG_FILE.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -130,21 +219,39 @@ def write_monitor_state(d: dict) -> None:
 # ---------------------------------------------------------------- 进程 / 环境
 
 def processes() -> dict:
-    """列出 watcher(pwsh) 与 gotohp 进程。"""
+    """列出 watcher 与 gotohp 进程。
+
+    watcher 必须按**命令行**识别（命令行里带 WatchAndUpload.ps1）。只按进程名
+    匹配 pwsh 会把用户终端、Agent 的 shell 等一起算进来，导致"watcher 还活着"
+    的误判——真死了也不会去拉起。
+    """
     res = {"pwsh": [], "gotohp": []}
     p = run(["tasklist", "/FO", "CSV", "/NH"])
-    if p.returncode != 0:
-        return res
-    for line in (p.stdout or "").splitlines():
-        cols = [c.strip('"') for c in line.split('","')]
-        if len(cols) < 2:
-            continue
-        name, pid = cols[0].lstrip('"'), cols[1]
-        low = name.lower()
-        if low.startswith("gotohp"):
-            res["gotohp"].append({"name": name, "pid": pid})
-        elif low in ("pwsh.exe", "powershell.exe"):
-            res["pwsh"].append({"name": name, "pid": pid})
+    if p.returncode == 0:
+        for line in (p.stdout or "").splitlines():
+            cols = [c.strip('"') for c in line.split('","')]
+            if len(cols) < 2:
+                continue
+            name, pid = cols[0].lstrip('"'), cols[1]
+            low = name.lower()
+            if low.startswith("gotohp"):
+                res["gotohp"].append({"name": name, "pid": pid})
+
+    # watcher：命令行含 WatchAndUpload.ps1。用 PowerShell 查（wmic 在新 Windows
+    # 上已被移除）。必须排除 $PID —— 查询命令自己的命令行里也含 WatchAndUpload.ps1，
+    # 不排除就会把自己算成 watcher。
+    try:
+        q = run(["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Process -Filter "
+                 "\"Name='pwsh.exe' or Name='powershell.exe'\" | "
+                 "Where-Object { $_.CommandLine -like '*WatchAndUpload.ps1*' "
+                 "-and $_.ProcessId -ne $PID } | "
+                 "ForEach-Object { $_.ProcessId }) -join ' '"], timeout=45)
+        for pid in (q.stdout or "").split():
+            if pid.isdigit():
+                res["pwsh"].append({"name": "pwsh.exe", "pid": pid})
+    except Exception:  # noqa: BLE001
+        pass
     return res
 
 
@@ -216,10 +323,34 @@ def main() -> int:
     procs = processes()
 
     # --- 卡住判定
+    # job_watch.log 只在交互模式下有内容，silent 后台模式不更新它，
+    # 拿它的 mtime 判断卡死会 100% 误判 STALL，进而 --fix 杀掉正在上传的进程。
+    # 真实信号有三个：watcher 进程在不在、上传进度文件新不新、DB 日志新不新。
     try:
         log_age_min = (time.time() - LOG_FILE.stat().st_mtime) / 60
     except Exception:  # noqa: BLE001
         log_age_min = 9999.0
+    db_age_min = db_log_age_min()
+    prog_age_min = progress_file_age_min()
+
+    pwsh_alive = bool(procs["pwsh"])
+    gotohp_alive = bool(procs["gotohp"])
+
+    if not pwsh_alive:
+        stalled = True
+        stall_reason = "watcher 进程不存在"
+    elif not gotohp_alive:
+        # 没有上传子进程 = 当前没在传。%TEMP% 里可能残留着上次崩溃的进度文件，
+        # 那不是"卡死"的证据。
+        stalled = False
+        stall_reason = ""
+    elif prog_age_min is None:
+        stalled = False
+        stall_reason = ""
+    else:
+        stalled = prog_age_min > STALL_MIN
+        stall_reason = (f"上传进度文件已 {prog_age_min:.1f} 分钟没更新"
+                        if stalled else "")
 
     index = hb.get("index")
     total = hb.get("total")
@@ -246,10 +377,7 @@ def main() -> int:
             pass
 
     finished = bool(total) and isinstance(remaining, int) and remaining == 0
-    # 两种卡住形态：日志静默超过阈值，或上传子进程消失（主进程僵住）
-    stalled = log_age_min > STALL_MIN or (
-        not finished and not procs["gotohp"] and log_age_min > 3
-    )
+    # 两种卡住形态：watcher 进程死了，或上传进度文件长时间不更新（上传僵住）
 
     env = {
         "proxy": proxy_ok(),
@@ -264,7 +392,7 @@ def main() -> int:
         status = "DONE"
     elif stalled:
         status = "STALL"
-        actions.append(f"log silent {log_age_min:.1f} min")
+        actions.append(stall_reason or "watcher 无响应")
         if not env["proxy"]:
             actions.append("proxy 127.0.0.1:%d unreachable" % PROXY_PORT)
             needs_human = True
@@ -292,14 +420,12 @@ def main() -> int:
                     actions.append(f"launch watcher: {r}")
                     time.sleep(45)
                 else:
-                    # pwsh 还在但没干活：等 60 秒看日志是否恢复
+                    # pwsh 还在但上传僵住：等 60 秒看进度文件是否恢复
                     time.sleep(60)
-                try:
-                    age2 = (time.time() - LOG_FILE.stat().st_mtime) / 60
-                except Exception:  # noqa: BLE001
-                    age2 = 9999.0
+                age2 = progress_file_age_min()
+                age2 = 9999.0 if age2 is None else age2
                 if age2 < 2:
-                    actions.append(f"recovered, log active again ({age2:.1f} min)")
+                    actions.append(f"recovered, progress active again ({age2:.1f} min)")
                     status = "FIXED"
                     hb = read_heartbeat()
                     prog = read_last_progress()
@@ -320,6 +446,8 @@ def main() -> int:
         "current_file": hb.get("current_file"),
         "percent": prog.get("percent"),
         "log_age_min": round(log_age_min, 1),
+        "db_log_age_min": round(db_age_min, 1) if db_age_min is not None else None,
+        "progress_age_min": round(prog_age_min, 1) if prog_age_min is not None else None,
         "rate_mbps": round(mbps, 2) if mbps else None,
         "advanced_since_last": advanced,
         "hours_since_last": round(hours, 2) if hours else None,
@@ -349,6 +477,8 @@ def main() -> int:
         print(f"  progress : {index}/{total}  remaining={remaining}  "
               f"file={report['current_file']}  {prog.get('percent')}%")
         print(f"  log idle : {log_age_min:.1f} min   disk={env['disk_gb']}G   proxy={env['proxy']}")
+        print(f"  真实活动 : db_log={db_age_min if db_age_min is None else round(db_age_min,1)} min   "
+              f"progress={prog_age_min if prog_age_min is None else round(prog_age_min,1)} min")
         if advanced is not None:
             if mbps:
                 print(f"  since last check: +{advanced} files in {hours:.2f}h  (≈{mbps:.2f} MB/s)")

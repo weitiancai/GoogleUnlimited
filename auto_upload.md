@@ -259,6 +259,15 @@ c.close()
 - 只有 `.mp4` → 用默认 `GoogleUnlimited\mp4split\split_folder.py`
 - 出现 `.avi/.wmv/.mkv/.mov/.ts/...` → 用后备 `media-pipeline\split\split_folder.py`（同名片段归档语义相同），或在告知用户后只处理 mp4
 
+**大空间紧张时加 `--big-first`（降序）**：脚本默认按文件大小**升序**处理。升序意味着最大的文件排在最后，而那正是可用空间最低的时候——大文件切不动就会被"跳过"（保留原文件，等于没切成）。加 `--big-first` 让最大的文件**第一个**处理，此时回收站刚清空、可用空间最高。
+
+```powershell
+# 空间紧张（大文件多、盘剩余不多）时用降序
+& $py '...\mp4split\split_folder.py' '<SRC>' 500MB --recursive --big-first
+```
+
+> `--big-first` 是 `split_folder.py` 里的隐藏开关，不在 `--help` 里，但它确实生效（`videos.sort(..., reverse="--big-first" in sys.argv)`）。
+
 ### 5.2 先演练，再真跑
 
 ```powershell
@@ -297,6 +306,10 @@ print("片段总体积: %.2f GB" % (sum(os.path.getsize(p) for p in segments)/10
 ```
 
 `未切/残留原件` 应为 0（除非有文件本身小于目标或单段无法切，需逐条说明）。同时确认没有 `.mp4split_tmp` 残留目录。
+
+> **ELST 损坏的自动兜底**：`mp4split.py` 的 `split_fast()` 在首轮只产出 1 段时，会自动用
+> `-ignore_editlist 1` 重试一次（2026-12-28 实测：6 个坏文件全部救回，时长偏差 ±0.00%）。
+> 日志里出现「已忽略编辑列表重新切分」即为兜底生效，不是异常。详见 §8 故障排查表。
 
 ### 5.4 写片段台账（丢失可定位）
 
@@ -363,6 +376,14 @@ for m in missing[:20]: print("   缺失:", m)
 - 自定义监控目录时，可能只是别的盘路径，同样直接用它。
 - 都不存在/为空 → 停手，告诉用户先在 `watch_dirs.txt` 配目录并重启 watcher。
 
+> ⚠️ **监控目录必须和源目录在同一个盘**（除非目标盘装得下全部片段）。跨盘移动是"复制 + 删除"，目标盘要**同时**装下全部片段——片段总量常常超过目标盘的空闲空间。2026-12-28 的 E 盘批次就是这种情况：源在 E 盘（556.8 GB 视频，E 盘只剩 47.7 GB），C 盘只有 210.7 GB，**搬不到 C 盘**。正确做法是在 E 盘上建汇总目录（如 `E:\PhotosUpload`），同盘 rename 零成本，片段原地等待上传。改完 `watch_dirs.txt` **必须重启 watcher**：
+>
+> ```powershell
+> & 'C:\Users\17119\GoogleUnlimited\GoogleUnlimited.bat' stop
+> Start-Sleep -Seconds 4
+> & 'C:\Users\17119\GoogleUnlimited\GoogleUnlimited.bat' silent
+> ```
+
 ### 6.2 移动（建批次子目录，拍平，重名即停）
 
 在目标目录下用**源目录名**建一个批次子目录，避免与已上传文件撞名、也便于日后清理；**但不再重建源目录下的分组子目录**：
@@ -393,6 +414,18 @@ else:
 
 - 同名冲突**不要自动覆盖**：停下来让用户决定（大小相同多半是重复，可删源；不同则改名）。
 - 移动完成后，源目录应只剩非视频文件（本例是 8 个隐藏的 `.torrent`）——用 `Get-ChildItem -Force` 复核，别漏看隐藏文件。
+
+> **更省事的做法**：`media-pipeline\tools\flatten_move.py` 封装了同样的逻辑，并多两条安全约束：
+> ① **只搬"原视频已经切完"的片段**——同一目录下 base 视频的 `.mp4` 原件不存在才算切完；切分中或正在做时长校验的片段绝不碰，
+> 否则 `split_folder.py` 的校验会失败并把片段删掉；
+> ② 跨目录同名片段**直接中止**不覆盖。
+>
+> ```powershell
+> # 切完一次性搬
+> & 'C:\Python312\python.exe' 'C:\Users\17119\GoogleUnlimited\media-pipeline\tools\flatten_move.py' '<SRC>' '<批次目标目录>'
+> # 边切边搬（切分器每结束一个视频就搬走，上传可以提前开始）
+> & 'C:\Python312\python.exe' 'C:\Users\17119\GoogleUnlimited\media-pipeline\tools\flatten_move.py' '<SRC>' '<批次目标目录>' --watch --interval 45
+> ```
 
 ### 6.3 确认 watcher 拾取并开始上传
 
@@ -465,12 +498,14 @@ print("本批次已上传完成: %d" % n)
 | `✗ 连不上数据库` | 云 MySQL 3306 不通 / 安全组 | 照脚本内的 4 条建议排查；可先跳过登记继续后续步骤，下次补采 |
 | `collect.py` 报 `No module named 'mysql'` | 解释器不是 `C:\Python312` 或装了空壳 `mysql` 包 | 用 `C:\Python312\python.exe`；缺包装 `mysql-connector-python` / `pymysql` |
 | split 报 `不是有效文件夹` | 路径带引号被当字面量或拖尾空格 | 传参时不要包含外层引号；用 `--recursive` 覆盖子目录 |
-| split 显示 `完成：N 段` 但 `未切/残留原件`>0 | 文件小于目标或源不是有效视频 | 正常保留；逐个汇报给用户 |
+| split 显示 `完成：N 段` 但 `未切/残留原件`>0 | 文件小于目标，或源不是有效视频 | 正常保留；逐个汇报给用户。若日志里带「已忽略编辑列表重新切分」，见下一行 |
+| **split 日志出现 `切分完成：1 段` → `跳过：实际只产出 1 段，保留原文件`** | 该 mp4 的 **ELST（编辑列表）损坏**：ffmpeg 解析到它就放弃读包，吐 1 段也算"成功" | 脚本已内置 fallback——自动加 `-ignore_editlist 1` 重切一次。看到「注意：原文件的编辑列表(ELST)损坏，已忽略编辑列表重新切分」就说明**修复成功**。仍失败则手工查：`ffprobe -v error -ignore_editlist 1 -count_packets -select_streams v:0 -show_entries stream=nb_read_packets "<file>"`，包数应等于 `stsz` 样本数 |
 | split 中途 `空间不足` | 原文件与片段并存 + 360 把删除重定向到回收站 | 脚本会等空间回收（最多 900s）；仍不足就清空回收站或腾盘后续跑 |
 | 切完发现原文件没了且**回收站里也没有** | 默认走 `unlink()` 永久删除 | 这就是预期行为（铁律 4）；下次要可恢复就加 `--trash` |
 | `job_watch.log` 一直不更新 | silent 模式无控制台，日志在 SQLite | 查 `gphotos.db` 的 `logs` 表，或 `GoogleUnlimited.bat logs`（**不是故障**） |
 | `watcher_state.json` 的 `updated_at` 停住不动 | 上传中同步阻塞，心跳没机会跑 | 看 pid + 进度文件判断（§3.3）；没在上传时才按"死了"处理 |
 | `watcher_state.json` 的 `total` / `queue_remaining` 恒为 0 | 队列只在内存，不落盘 | 正常；以 `current_file` 和进度文件为准 |
+| **日志刷 `the upload engine reported no result` + `GAVE UP after 5 upload attempts`，但文件其实早就在 Google Photos 里了** | **watcher 读引擎 stdout 时用了控制台代码页解码**。引擎输出 UTF-8，若 watcher 是从中文 Windows（GBK/936）控制台启动的，JSON 里的路径会解成乱码（`迅雷下载`→`杩呴浄涓嬭浇`、全角括号→`锛?锛?`），按路径查结果必然落空 → **上传其实成功了，却一律记成失败**，重试 5 次后放弃 | ① 已修：`WatchAndUpload.ps1` 两处 `ProcessStartInfo` 都加了 `StandardOutputEncoding/StandardErrorEncoding = UTF8`（不再依赖控制台代码页）② **重启前先清 `retry_queue`**：`DELETE FROM retry_queue;`——否则里面 attempts≥4 的文件重启后会直接被判 GAVE UP ③ 文件本身没被删（引擎失败不删本地副本），重启后会自动重排，**可恢复** ④ 判断依据：手动跑引擎若 480 MB 只花 5 秒（≈77 MB/s，远超代理的 2.7 MB/s 上限），说明服务端已有该文件 |
 | 源目录"少了" `.torrent` 文件 | `.torrent` 带隐藏属性，默认不显示 | `Get-ChildItem -Force` 复核 |
 | 移完日志无反应 | watcher 已死 / 目标目录不在 watch_dirs / 搬错盘 | 拉起 watcher；核对 `watch_dirs.txt` 与目标路径一致 |
 | 片段被改名或出现 `*.dupkeep` | 之前去重流程的产物 | 忽略；不影响本次 |
@@ -478,6 +513,7 @@ print("本批次已上传完成: %d" % n)
 | **监控目录里的片段数量悄悄变少** | 原件已被删除（铁律 4），片段再丢=永久损失。实测踩到：100 段移入后变 95 段，丢的 5 段不在磁盘、不在回收站、无任何日志（watcher / SQLite / journal 都没有），watcher 与 gotohp 引擎代码里都没有删媒体文件的路径 | ① 立刻跑 §5.4 核对脚本，定位丢了哪几个 ② 对照 SQLite `logs`：**没有 SUCCESS 记录却消失**=上传前就被删；有 SUCCESS 记录却消失=上传后被删 ③ 检查 `gotohp.config` 的 `delete_from_host`（为 true 时引擎会删本地副本）④ 检查 360 / 清理类常驻进程 ⑤ 要坐实执行者需**管理员**权限读 USN 日志：`fsutil usn readjournal C: csv`（非管理员报 `Error 5: Access is denied`） |
 | 片段没上传就被删，且查不到执行者 | 同上，可能是文件过滤器 / 清理工具在扫描目录后清理 | 兜底：下批改用 `--keep-source`（§9），原件不删，片段丢了还能从原件重切 |
 | **公开仓库里出现明文口令** | 本仓库是公开的，git 历史里的口令任何人可读（`raw.githubusercontent.com/<repo>/<branch>/<file>` 免登录） | ①**立刻改口令** ②云安全组把 3306 限制到本机 IP，别对 0.0.0.0 开放 ③用 `git filter-repo` 清历史再强推 ④之后凭据只走环境变量或 gitignore 的本地文件（§1.0）。**改口令比清历史更急**：历史清掉了，旧口令仍然有效 |
+| 想让手机收到上传进度通知 | Windows 版看门狗 | 见 **《WATCHDOG.md》**：`Watchdog.bat` 一行命令、12 小时一次计划任务、Bark 推送；**只报告不动手**，与 `--fix` 分开 |
 
 ---
 
@@ -523,9 +559,51 @@ print("本批次已上传完成: %d" % n)
 
 估算公式：`上传时长(小时) ≈ 总量(MB) / 3 / 3600`。上传是 watcher 单线程串行，批量越大总时长线性增长。
 
+**2026-12-28 实测（E 盘 556.77 GB 批次）**：切分 **~130 MB/s**，97 个文件 / 58 分钟（1125 段）+ 6 个 ELST 坏文件重切 63 段 / 3 分钟；
+上传稳定在 **2.7–2.8 MB/s**（每段 ~470 MB / 177 秒），**1188 段 / 556.28 GB ≈ 57 小时**。按 2.75 MB/s 估算比 3.0 保守值准：
+`上传时长(小时) ≈ 总量(MB) / 2.75 / 3600`。
+
 ---
 
 ## 12. 修订记录
+
+### v2.5 · 2026-12-31 上午（Windows 看门狗 + Bark 推送）
+
+| # | 内容 | 说明 |
+|---|---|---|
+| 1 | 新增 `watchdog.py` + `Watchdog.bat` | 每 12 小时跑一次巡检，把结论推到 iOS Bark。**只报告不动手**：不杀进程、不重启 watcher、不删文件。命令行 `Watchdog.bat` / `Watchdog.bat install` / `uninstall` / `status` |
+| 2 | 进度指标改用 `uploads` 表 | `watcher_state.json` 的 `index`/`total`/`queue_remaining` 在 silent 模式下**恒为 0**，拿它算推进量永远是 0；唯一可信来源是 SQLite 的真实行数与字节数 |
+| 3 | 与上次快照比对 | `watchdog_state.json` 存上次的段数/字节/时间，算出推进量、速率 MB/s、预计剩余时间 |
+| 4 | 卡住判定四选一 | watcher 进程不存在（按命令行识别）｜最近一次 SUCCESS 太老｜进度文件不更新｜与上次比零推进 |
+| 5 | 修 `monitor_upload.py` 的 `progress_file_age_min()` | `%TEMP%` 里几天前的旧进度文件被当成了现状，会把「刚好在两个文件之间」误判成「13 天没动过」。现在只认 12 分钟以内的新鲜文件 |
+| 6 | Bark 密钥不进仓库 | `bark_config.json` 已 gitignore；仓库里只留 `bark_config.example.json` 模板；也支持 `BARK_KEY` 环境变量 |
+
+详见 **《WATCHDOG.md》**。
+
+### v2.4 · 2026-12-31 上午（上传"假失败"事故复盘）
+
+12-30 13:41 之后上传彻底停摆，日志却是"每秒失败一个文件"的刷屏。查下来是**编码问题，不是网络问题**——**91 个 mp4 里最重的 6 个反而是唯一没被上传的**这种"部分成功"最容易误判成"代理不行"。
+
+| # | 现象 | 根因 | 处理 |
+|---|---|---|---|
+| 1 | 代理正常、Photos 端点可达、引擎手动跑成功，但 watcher 全程记失败 | watcher 从中文 Windows（GBK/936）控制台启动时，引擎的 UTF-8 stdout 被按代码页解码，JSON 里的路径变乱码，**按路径查结果必然落空** → 报 `the upload engine reported no result`，重试 5 次后 GAVE UP | `WatchAndUpload.ps1` 两处 `ProcessStartInfo` 显式设 `StandardOutputEncoding/StandardErrorEncoding = UTF8`，不再依赖控制台代码页。实测重启后立刻出现 SUCCESS 落库 |
+| 2 | 149 个文件已重试 4 次，重启后会被直接判 GAVE UP | `retry_queue` 的 attempts 会跨重启继承，`attempts+1 >= MAX_RETRY(5)` 就放弃 | 重启前先 `DELETE FROM retry_queue;` |
+| 3 | 担心"已经放弃的文件"丢了 | 引擎失败**不删本地副本**，`delete_from_host: false` | 磁盘上 282 个缺失文件一个没少，重启后自动重排；人工核对：现场文件数 = 台账数 = 1188 |
+| 4 | 怎么判断"服务端其实早就有了" | 代理上限 2.7 MB/s，480 MB 不可能 5 秒传完 | 手动跑引擎：480 MB 用 6.5 秒 = 77 MB/s → 服务端已有；引擎直接回 mediaKey，不重传 |
+
+**教训**：批量上传跑久了，"上传停了"要分三种看——① 引擎还在传（进度文件在动）② 引擎跑了但结果回不来（查 stdout 解码）③ 根本没跑（查进程与日志）。别一见"没进度"就去动代理。
+
+### v2.3 · 2026-12-28 晚（E 盘批次实跑）
+
+跑 `E:\迅雷下载`（97 个 mp4 / 556.77 GB）全程，本版补了三处实战缺口。
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | 6 个文件切分只产出 1 段就"成功"，脚本按规则保留原件 → **这 6 个永远不会进上传队列** | 根因是这些 mp4 的 **ELST（编辑列表）损坏**，ffmpeg 解析到它就放弃读包。`mp4split.py` 的 `split_fast()` 增加 fallback：首轮不足 2 段时自动加 `-ignore_editlist 1` 重试。实测 6 个文件全部救回，**总时长偏差 ±0.00%**，与正常文件无异。§5.3 加注，§8 故障排查加条目 |
+| 2 | 拍平搬运要手工写一段脚本，且容易在"切分还没校验完"时误搬片段（会让切分器校验失败并删片段） | 新增 `media-pipeline\tools\flatten_move.py`：只搬"原件已消失"的片段、同名即停、可 `--watch` 边切边搬。§6.2 补用法 |
+| 3 | 监控目录在 E 盘时，`watch_dirs.txt` 加完不重启 watcher 就不会生效 | §6.1 写明「监控目录必须与源目录同盘（跨盘移动会产生额外副本，空间翻倍）」+ 改完 `watch_dirs.txt` 必须重启 watcher 的命令 |
+
+本批次最终：**97 个 mp4 → 1188 段 / 556.28 GB**，全部进 `E:\PhotosUpload\迅雷下载\`，源目录零残留 mp4。
 
 ### v2.2 · 2026-12-15 下午（凭据外置）
 

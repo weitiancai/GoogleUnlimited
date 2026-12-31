@@ -30,6 +30,12 @@ identity.profile
 # Local DB credentials for collect.py (contains the MySQL password)
 collect.local.json
 media-pipeline/config.json
+db_config.json
+db_config.py
+
+# Bark push credentials for watchdog.py (contains the device key)
+bark_config.json
+watchdog_state.json
 
 # Python bytecode cache
 __pycache__/

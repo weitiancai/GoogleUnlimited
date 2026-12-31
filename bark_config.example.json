@@ -1,0 +1,12 @@
+{
+  "key": "",
+  "server": "https://api.day.app",
+  "group": "GoogleUnlimited",
+  "ttl": 600,
+  "sound": "",
+  "icon": "",
+  "watch_dir": "E:\\PhotosUpload",
+  "stall_minutes": 30,
+  "interval_hours": 12,
+  "_note": "key 从 Bark App 右上角复制，形如 xxxxxxxxxxxxxxxxxxxxxxxx。填好后另存为 bark_config.json（该文件已在 .gitignore 里，不会进仓库）。也可以用环境变量 BARK_KEY 代替本文件。"
+}
