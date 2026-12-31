@@ -140,15 +140,67 @@ def uploaded_progress(prefix: str) -> tuple[int, int]:
         return 0, 0
 
 
-def pending_on_disk(watch_dir: str) -> int:
-    """监控目录里还躺着的媒体文件数（文件被 purge 之前一直都在）。"""
+MEDIA_EXT = (".mp4", ".mkv", ".mov", ".avi", ".wmv", ".m4v", ".ts", ".webm", ".mpg", ".mpeg")
+
+
+def known_uploaded_paths(watch_dir: str) -> set[str]:
+    """uploads 表里属于该监控目录的已入库文件路径（规范化后）。"""
+    if not DB_FILE.exists():
+        return set()
+    root = os.path.normcase(os.path.abspath(watch_dir))
+    try:
+        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = con.execute(
+                "SELECT path FROM uploads WHERE path LIKE ?", (root + os.sep + "%",)
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return set()
+    out: set[str] = set()
+    for (p,) in rows:
+        try:
+            out.add(os.path.normcase(os.path.abspath(p)))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def scan_watch_dir(watch_dir: str) -> dict:
+    """扫描监控目录，区分「已入库」和「还没传」的媒体文件。
+
+    不能用 on_disk - up_count 算待传数：up_count 是历史累计（含已被 purge
+    掉的上一批），新一批文件刚丢进来时差值会是 0，会把有待传文件误判成空闲。
+    只能按「这一条路径在不在 uploads 表里」逐个比。
+    """
     root = Path(watch_dir)
+    out = {"total": 0, "done": 0, "pending": 0, "pending_bytes": 0, "total_bytes": 0}
     if not root.is_dir():
-        return 0
-    total = 0
+        return out
+    known = known_uploaded_paths(watch_dir)
     for dp, _dn, fn in os.walk(root):
-        total += sum(1 for n in fn if n.lower().endswith((".mp4", ".mkv", ".mov", ".avi")))
-    return total
+        for name in fn:
+            if not name.lower().endswith(MEDIA_EXT):
+                continue
+            full = os.path.join(dp, name)
+            out["total"] += 1
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                size = 0
+            out["total_bytes"] += size
+            if os.path.normcase(os.path.abspath(full)) in known:
+                out["done"] += 1
+            else:
+                out["pending"] += 1
+                out["pending_bytes"] += size
+    return out
+
+
+def pending_on_disk(watch_dir: str) -> int:
+    """监控目录里还没入库的媒体文件数。"""
+    return int(scan_watch_dir(watch_dir)["pending"])
 
 
 def live_progress() -> dict:
@@ -277,7 +329,9 @@ def build_report(cfg: dict) -> dict:
     watch_dir = str(cfg.get("watch_dir") or r"E:\PhotosUpload")
 
     up_count, up_bytes = uploaded_progress(watch_dir)
-    on_disk = pending_on_disk(watch_dir)
+    disk = scan_watch_dir(watch_dir)
+    on_disk = int(disk["total"])
+    pending = int(disk["pending"])
 
     prev: dict = {}
     if WD_STATE.exists():
@@ -300,7 +354,9 @@ def build_report(cfg: dict) -> dict:
                      datetime.strptime(str(prev_ts)[:19], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
         except Exception:  # noqa: BLE001
             hours = None
-    rate_mbps = (delta_bytes / 1024 / 1024 / hours) if (hours and hours > 0.05) else None
+    # 注意单位：这里是 MB/**秒**。除以 hours 得到的是 MB/小时，
+    # 曾经直接当 MB/s 显示，一度报出过 36000+ MB/s 的假速率。
+    rate_mbps = (delta_bytes / 1024 / 1024 / (hours * 3600)) if (hours and hours > 0.05) else None
 
     prog_age = progress_file_age_min()
     succ_age = last_success_age_min()
@@ -311,25 +367,37 @@ def build_report(cfg: dict) -> dict:
     gotohp_alive = bool(procs["gotohp"])
     stall_min = int(cfg.get("stall_minutes") or DEFAULT_STALL_MIN)
 
+    remaining_seg = pending
+    # 空闲判定：目录里没有任何还没入库的文件，且此刻没有任何东西在传。
+    # 这种情况不是「卡住」——是这批已经传完、watcher 在等下一个批次。
+    cur_path = str(hb.get("current_path") or "").strip()
+    idle = (pending == 0 and not gotohp_alive
+            and not live["file"] and not cur_path)
+
     problems: list[str] = []
     if not watcher_alive:
         problems.append("watcher 进程不存在（已挂）")
-    elif succ_age is not None and succ_age > stall_min:
-        # 最可信的信号：DB 里最近一次"成功传完"太久以前
-        problems.append(f"已经 {succ_age:.0f} 分钟没有成功传完一个文件（卡住）")
-    elif succ_age is None and gotohp_alive and prog_age is not None and prog_age > stall_min:
-        problems.append(f"上传进度文件 {prog_age:.0f} 分钟没更新（连接死了）")
-    if hours and hours > 1 and delta_count == 0 and prev_count > 0:
-        problems.append(f"和上次巡检比 {hours:.1f} 小时零推进（在空转）")
+    elif not idle:
+        if succ_age is not None and succ_age > stall_min:
+            # 最可信的信号：DB 里最近一次"成功传完"太久以前
+            problems.append(f"已经 {succ_age:.0f} 分钟没有成功传完一个文件（卡住）")
+        elif succ_age is None and gotohp_alive and prog_age is not None and prog_age > stall_min:
+            problems.append(f"上传进度文件 {prog_age:.0f} 分钟没更新（连接死了）")
+        if hours and hours > 1 and delta_count == 0 and prev_count > 0:
+            problems.append(f"和上次巡检比 {hours:.1f} 小时零推进（在空转）")
     if not proxy_ok():
         problems.append("代理 127.0.0.1 不可达")
 
-    remaining_seg = max(0, on_disk - up_count)
     eta_hours = None
     if rate_mbps and rate_mbps > 0 and remaining_seg:
         eta_hours = remaining_seg * AVG_SEG_MB / rate_mbps / 3600
 
-    status = "OK" if not problems else "STALL"
+    if problems:
+        status = "STALL"
+    elif idle:
+        status = "IDLE"
+    else:
+        status = "OK"
 
     return {
         "checked_at": now_str(),
@@ -339,7 +407,9 @@ def build_report(cfg: dict) -> dict:
         "uploaded_bytes": up_bytes,
         "uploaded_gb": round(up_bytes / 1024 ** 3, 2),
         "on_disk": on_disk,
+        "done_on_disk": int(disk["done"]),
         "remaining_segments": remaining_seg,
+        "idle": idle,
         "delta_count": delta_count,
         "delta_gb": round(delta_bytes / 1024 ** 3, 2) if delta_bytes is not None else None,
         "hours_since_last": round(hours, 2) if hours else None,
@@ -351,7 +421,7 @@ def build_report(cfg: dict) -> dict:
         "current_size_mb": round((live["total"] or hb.get("current_size") or 0) / 1048576, 1),
         "live_percent": (round(live["uploaded"] * 100 / live["total"], 1)
                          if live["total"] else None),
-        "percent": round(up_count * 100 / on_disk, 1) if on_disk else None,
+        "percent": round(disk["done"] * 100 / on_disk, 1) if on_disk else None,
         "last_success_age_min": round(succ_age, 1) if succ_age is not None else None,
         "progress_age_min": round(prog_age, 1) if prog_age is not None else None,
         "db_log_age_min": round(db_age, 1) if db_age is not None else None,
@@ -369,11 +439,16 @@ def format_body(rep: dict) -> str:
     lines: list[str] = []
     if rep["status"] == "OK":
         lines.append("状态：正常推进 ✅")
+    elif rep["status"] == "IDLE":
+        lines.append("状态：空闲待命 ✅（没有待传文件，watcher 在等下一批）")
     else:
         lines.append("状态：异常 ❌ " + "；".join(rep["problems"]))
     if rep.get("percent") is not None:
         lines.append(f"进度：{rep['uploaded_count']}/{rep['on_disk']} 段 · "
                      f"{rep['uploaded_gb']} GB（{rep['percent']}%）")
+    elif rep.get("on_disk") == 0:
+        lines.append(f"进度：已传 {rep['uploaded_count']} 段 · {rep['uploaded_gb']} GB"
+                     "（本地副本已清理）")
     else:
         lines.append(f"进度：已传 {rep['uploaded_count']} 段 · {rep['uploaded_gb']} GB")
     if rep.get("hours_since_last"):
@@ -480,13 +555,19 @@ def main() -> int:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         print(f"[{rep['checked_at']}] status={rep['status']}")
-        print(f"  进度   : {rep['uploaded_count']}/{rep['on_disk']} 段  "
-              f"{rep['uploaded_gb']} GB  ({rep['percent']}%)")
+        if rep.get("on_disk"):
+            print(f"  进度   : {rep['uploaded_count']}/{rep['on_disk']} 段  "
+                  f"{rep['uploaded_gb']} GB  ({rep['percent']}%)")
+        else:
+            print(f"  进度   : 已传 {rep['uploaded_count']} 段  {rep['uploaded_gb']} GB  (本地已清理)")
         if rep.get("hours_since_last") and rep.get("delta_count") is not None:
             print(f"  较上次 : +{rep['delta_count']} 段 / {rep['delta_gb']} GB  "
                   f"({rep['hours_since_last']}h"
                   + (f", {rep['rate_mbps']} MB/s)" if rep.get("rate_mbps") else ")"))
-        print(f"  在传   : {os.path.basename(str(rep['current_file']))}  {rep['current_size_mb']} MB")
+        if rep.get("current_file"):
+            print(f"  在传   : {os.path.basename(str(rep['current_file']))}  {rep['current_size_mb']} MB")
+        else:
+            print("  在传   : 无")
         print(f"  磁盘   : {Path(rep['watch_dir']).anchor} 盘 {rep.get('watch_disk_gb')} GB   "
               f"watcher={'alive' if rep['watcher_alive'] else 'DEAD'}")
         if rep.get("eta_hours"):
@@ -499,7 +580,7 @@ def main() -> int:
             print("--- 正文 ---")
             print(body)
 
-    return 0 if rep["status"] == "OK" else 3
+    return 0 if rep["status"] in ("OK", "IDLE") else 3
 
 
 if __name__ == "__main__":
