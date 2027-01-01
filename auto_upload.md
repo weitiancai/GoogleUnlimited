@@ -45,6 +45,8 @@
 | **上传日志（真实来源）** | `C:\Users\17119\GoogleUnlimited\gphotos.db` → 表 `logs` |
 | 上传结果台账 | `C:\Users\17119\GoogleUnlimited\gphotos.db` → 表 `uploads` |
 | **下载完整性扫描** | `scan-download-status.py`（仓库根目录，§3.4 用） |
+| **待上传清单** | `batch-file-plan.py`（§5.3 小文件坑，Step 2/2.4/3 共用口径） |
+| **批次原件清理** | `cleanup-batch-sources.py` + `wait-cleanup-sources.sh`（上传确认后才删原件） |
 | 实时上传进度 | `%TEMP%\gotohp-progress-*.json`（每个上传进程一个，用完即删） |
 
 **两版 split 的差别**：默认版只认 `.mp4`；后备版支持 `mp4/mkv/avi/wmv/mov/ts/mpg`，参数（目录、大小、`--recursive`、`--dry-run`、`--keep-source`）完全一致。Step 2 会先探测扩展名再选。**后备版是自包含的一对**：`split_folder.py` 会从自己所在目录 `import mp4split`，所以 `media-pipeline\split\` 下的 `split_folder.py` 和 `mp4split.py` 必须一起用。
@@ -381,6 +383,21 @@ print("片段总体积: %.2f GB" % (sum(os.path.getsize(p) for p in segments)/10
 
 `未切/残留原件` 应为 0（除非有文件本身小于目标或单段无法切，需逐条说明）。同时确认没有 `.mp4split_tmp` 残留目录。
 
+> ### ⚠️ 小于目标大小的文件：切分脚本会**跳过**，但它仍然是交付物
+>
+> 源文件小于 `500MB` 时 mp4split 打印「跳过：未超过目标 500.0 MB」并**保持原名不切**。
+> 它没有 `（N）` 后缀，所以**只按 `（N）` 挑片段的搬运逻辑会把它整个漏掉**——
+> 实测踩到过：单文件 7.7 MB 的批次，登记进库了、切分跳过了、搬运搬了 0 个文件，
+> 台账 0 行，**这个文件在云端根本不存在**。
+>
+> 所以"待上传清单"的口径必须是：**切出来的片段 + 未切分的小文件**。
+> 区分办法：不是片段、且**没有**同名片段系列（`X.mp4` ↔ `X（1）.mp4`）的，
+> 就是未切分的小文件；有同名片段系列的才是被切过的原件（`--keep-source` 模式下留在原地）。
+>
+> macOS 上由 `batch-file-plan.py` 统一实现，Step 2 核对 / 台账 / 搬运三处共用同一口径。
+> **台账是待上传清单的唯一真相**：搬运按台账走，不重新扫目录——片段一旦搬走，
+> 源目录里的原件就长得像"小文件"，重新分类会把同一份内容上传两遍。
+
 ### 5.4 写片段台账（丢失可定位）
 
 原件已被删除，片段再丢就是永久损失。所以切完立刻留一份清单，之后任何时候都能**算出少了哪几个**。
@@ -544,6 +561,8 @@ print("本批次已上传完成: %d" % n)
 
 | 现象 | 原因 | 处置 |
 |---|---|---|
+| 批次导入完"0 段已移入"，但源文件明明有 | **源文件小于分段阈值**，mp4split 跳过不改名，旧版搬运逻辑只挑 `（N）` 片段，把小文件漏了 | 用新版 `import-batch.sh`（§5.3 小文件坑）；已漏的批次重跑一次即可 |
+| 废纸篓里的文件 `ls` 得到 "Operation not permitted" | macOS 保护**废纸篓的目录列举**，但**已知路径直接访问是通的** | 用台账里的文件名逐个探测，别去枚举目录；`purge-vlog-trash.sh` / `cleanup-batch-sources.py --purge` 就是这么做的 |
 | `collect.py` 报 `路径不存在或不是文件夹`（路径看着完全正确） | **PowerShell 管道 BOM**，路径前多了 `\ufeff` | 换 §4.2 的 Python subprocess 写法；bash 下用 `printf` 即可 |
 | `collect.py` 中文路径乱码/找不到目录 | stdin 编码非 UTF-8 | 加 `PYTHONUTF8=1`（§4.2） |
 | `collect.py` 卡在 `请输入文件夹路径` | 没用管道喂路径，或路径含空格被拆 | 整段复制 §4.2 命令；路径用双引号 |
@@ -630,6 +649,7 @@ print("本批次已上传完成: %d" % n)
 | 给脚本喂路径的 BOM 陷阱 | 有（§4.2） | **没有**，bash 管道用 `printf` 即可 |
 | 上传代理 | 系统代理 | **必须走 `http://127.0.0.1:7897`** |
 | 下载完整性扫描 | 无此步 | **`python3 scan-download-status.py --dir ~/Movies --verify-pieces`**（§3.4）；迅雷落盘目录是 `~/Movies` |
+| 切分/搬运/清理 | 手写脚本 | **`import-batch.sh`**（Step 2 核对+台账+搬运）、**`batch-file-plan.py`**（待上传清单口径）、**`cleanup-batch-sources.py`**（三重确认后才删原件） |
 
 ### 12.2 坑 1：Phase 2 与 sweep 会把同一个文件上传两次
 

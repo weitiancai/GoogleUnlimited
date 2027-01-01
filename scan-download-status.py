@@ -267,30 +267,75 @@ def verify_pieces(torrent_path, target_name, target_path):
 
 # ---------------------------------------------------------------- 已入库判定
 
-def processed_batches():
-    """返回已按流程处理过的批次名集合（uploads 表 + manifests 台账）。"""
-    names = set()
+def uploaded_lookup():
+    """{file_name: (file_size, content_hash)} —— 已上传记录（只读）。"""
+    out = {}
     try:
         db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-        for (p,) in db.execute(
-            "SELECT path FROM uploads WHERE path LIKE '/Users/weimeng/vlog/%'"
-        ):
-            names.add(p.split("/vlog/", 1)[-1].split("/")[0])
+        for n, s, h in db.execute("SELECT file_name, file_size, content_hash FROM uploads"):
+            out[n] = (s or 0, h or "")
         db.close()
     except Exception:
         pass
+    return out
+
+
+def processed_batches():
+    """返回两个集合：
+    - `names`：有台账的批次名（处理过，但不确定传完没）
+    - `done`：台账里每一段都已上传（文件名+字节数一致且哈希非空）的批次名
+      —— 只有这批才算真的走完了，才能标成"已入库"
+    """
+    import csv
+    names, done = set(), set()
     try:
         for f in os.listdir(MANIFEST_DIR):
             if f.endswith(".csv"):
                 names.add(os.path.splitext(f)[0])
     except OSError:
         pass
-    return names
+    try:
+        db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        for name in list(names):
+            path = os.path.join(MANIFEST_DIR, name + ".csv")
+            try:
+                with open(path, encoding="utf-8-sig", newline="") as fh:
+                    rows = list(csv.DictReader(fh))
+            except OSError:
+                continue
+            if not rows:
+                continue
+            ok = True
+            for r in rows:
+                row = db.execute(
+                    "SELECT file_size, content_hash FROM uploads WHERE file_name = ?",
+                    (r.get("name"),),
+                ).fetchone()
+                if not row:
+                    ok = False
+                    break
+                size, h = (row[0] or 0), (row[1] or "")
+                try:
+                    if int(r.get("size")) != int(size):
+                        ok = False
+                        break
+                except (TypeError, ValueError):
+                    ok = False
+                    break
+                if not h:
+                    ok = False
+                    break
+            if ok:
+                done.add(name)
+        db.close()
+    except Exception:
+        pass
+    return names, done
 
 
 # ---------------------------------------------------------------- 扫描
 
-def scan_dir(root, processed, verify=False):
+def scan_dir(root, processed, done, uploaded, verify=False):
     results = []
     for entry in sorted(os.listdir(root)):
         path = os.path.join(root, entry)
@@ -399,14 +444,24 @@ def scan_dir(root, processed, verify=False):
             if missing or shorts:
                 rec["reason"] += f"（伴随文件未齐：{', '.join(missing + shorts)}）"
 
-        # 源文件已空且已入库 → 说明这批早就走完流程了
-        if rec["status"] in ("⬜ 未开始", "无元数据") and not on_disk and entry in processed:
+        # 主片在 uploads 表里有同名同大小、哈希非空的记录 ⇒ 这个文件传过了
+        # （有些批次是直接搬进监控目录传的，没有台账，光看目录认不出来）
+        if main and main["expect"] > 0:
+            row = uploaded.get(main["name"])
+            if row and row[0] == main["expect"] and row[1]:
+                rec["status"] = "📦 已入库"
+                rec["reason"] = "主片已有上传记录（同名同大小、哈希齐全）"
+
+        # 台账里的片段全部上传确认 ⇒ 这批已经走完流程了
+        if rec["status"] != "📦 已入库" and entry in done:
+            left = [f for f in rec["files"] if f["state"] == "✅" and f["size"] > 0]
+            rec["status"] = "📦 已入库"
+            rec["reason"] = "台账片段已全部上传确认"
+            if left:
+                rec["reason"] += f"（源目录还留着 {len(left)} 个原件待清理）"
+        elif entry in processed and rec["status"] in ("⬜ 未开始", "无元数据") and not on_disk:
             rec["status"] = "📦 已入库"
             rec["reason"] = "已按流程切分上传，原件已删"
-        elif rec["status"] == "✅ 完成" and entry in processed:
-            # 用 --keep-source 导入过：片段已切走上传，原件按文档建议保留在原地
-            rec["status"] = "📦 已入库"
-            rec["reason"] = "已按流程切分上传，原件按 --keep-source 保留"
 
         # 完成批次补容器校验（+ 可选的种子分片哈希校验）
         if rec["status"] == "✅ 完成" and main:
@@ -451,8 +506,9 @@ def main():
         print(f"❌ 目录不存在: {root}", file=sys.stderr)
         return 1
 
-    processed = processed_batches()
-    results = scan_dir(root, processed, args.verify_pieces)
+    processed, done = processed_batches()
+    uploaded = uploaded_lookup()
+    results = scan_dir(root, processed, done, uploaded, args.verify_pieces)
     loose = scan_loose_files(root)
 
     done = [r for r in results if r["status"] == "✅ 完成"]
@@ -475,7 +531,12 @@ def main():
     cnt = Counter(r["status"] for r in results)
     for k, v in sorted(cnt.items()):
         print(f"  {k:<12} {v} 个批次")
-    ready_bytes = sum(r["disk"] for r in done)
+    # 只算主片：导入过程中源目录里会同时存在原件和刚切出的片段，
+    # 用目录总大小会把片段重复算一遍
+    ready_bytes = 0
+    for r in done:
+        m = next((f for f in r["files"] if f.get("name") == r.get("main")), None)
+        ready_bytes += m["size"] if m else 0
     print(f"  ★ 可入库（已下完且未处理）: {len(done)} 个，合计 {ready_bytes/2**30:.2f} GB")
 
     if loose:

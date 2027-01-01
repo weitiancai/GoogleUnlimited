@@ -90,74 +90,46 @@ fi
 
 # ---------- Step 2 核对 ----------
 echo ""
-echo "--- Step 2 核对（片段数 / 残留原件 / 临时目录）---"
-CHECK="$(PYTHONUTF8=1 python3 - "$SRC" </dev/null <<'PYEOF'
-import os, re, sys
-src = sys.argv[1]
-seg = re.compile(r"[（(]\d+[）)]$")
-VID = ('.mp4','.mkv','.avi','.wmv','.mov','.ts','.m4v','.mpg')
-segments, sources = [], []
-for dp, dn, fn in os.walk(src):
-    if '.mp4split_tmp' in dp: continue
-    for n in fn:
-        p = os.path.join(dp, n)
-        if not n.lower().endswith(VID): continue
-        (segments if seg.search(os.path.splitext(n)[0]) else sources).append(p)
-tmp = any('.mp4split_tmp' in d for d, _, _ in os.walk(src))
-print("SEG=%d" % len(segments))
-print("LEFT=%d" % len(sources))
-print("BYTES=%d" % sum(os.path.getsize(p) for p in segments))
-print("TMP=%d" % (1 if tmp else 0))
-PYEOF
-)"
+echo "--- Step 2 核对（片段数 / 未切分小文件 / 保留原件 / 临时目录）---"
+# 用 batch-file-plan.py 统一口径：待上传清单 = 切出来的片段 + 未切分的小文件。
+# mp4split 对小于目标大小的文件会跳过不改名，这类文件同样是交付物，必须一起走。
+CHECK="$(PYTHONUTF8=1 python3 "$SCRIPT_DIR/batch-file-plan.py" counts "$SRC" </dev/null)"
 SEG_N="$(echo "$CHECK" | sed -n 's/^SEG=//p')"
-LEFT_N="$(echo "$CHECK" | sed -n 's/^LEFT=//p')"
+SMALL_N="$(echo "$CHECK" | sed -n 's/^SMALL=//p')"
+KEPT_N="$(echo "$CHECK" | sed -n 's/^KEPT=//p')"
+UPLOAD_N="$(echo "$CHECK" | sed -n 's/^UPLOAD=//p')"
 SEG_BYTES="$(echo "$CHECK" | sed -n 's/^BYTES=//p')"
 TMP_LEFT="$(echo "$CHECK" | sed -n 's/^TMP=//p')"
-echo "  片段: $SEG_N | 残留原件: $LEFT_N | 片段体积: $((SEG_BYTES / 1024 / 1024)) MB | 临时目录残留: $TMP_LEFT"
+echo "  片段: $SEG_N | 未切分小文件: $SMALL_N | 保留原件: $KEPT_N | 待上传合计: $UPLOAD_N | 体积: $((SEG_BYTES / 1024 / 1024)) MB | 临时目录残留: $TMP_LEFT"
 [ "$TMP_LEFT" = "1" ] && { echo "❌ 有 .mp4split_tmp 残留，中止"; exit 6; }
 
 # ---------- Step 2.4 台账 ----------
 echo ""
 echo "--- Step 2.4: 写片段台账 ---"
-PYTHONUTF8=1 python3 - "$SRC" "$MANIFEST" </dev/null <<'PYEOF'
-import os, re, csv, hashlib, sys, time
-src, out = sys.argv[1], sys.argv[2]
-seg = re.compile(r"[（(]\d+[）)]$")
-os.makedirs(os.path.dirname(out), exist_ok=True)
-rows = []
-t0 = time.time()
-paths = []
-for dp, dn, fn in os.walk(src):
-    if '.mp4split_tmp' in dp: continue
-    for n in fn:
-        if not n.lower().endswith(('.mp4','.mkv','.avi','.wmv','.mov','.ts','.mpg')): continue
-        if not seg.search(os.path.splitext(n)[0]): continue
-        paths.append(os.path.join(dp, n))
-for p in sorted(paths):
-    h = hashlib.sha1()
-    with open(p, 'rb') as f:
-        for c in iter(lambda: f.read(8*1024*1024), b''): h.update(c)
-    rows.append((os.path.basename(p), os.path.getsize(p), h.hexdigest(), os.path.relpath(p, src)))
-with open(out, 'w', newline='', encoding='utf-8-sig') as f:
-    w = csv.writer(f); w.writerow(["name","size","sha1","relpath"]); w.writerows(rows)
-print("  台账: %s | 片段数: %d | 耗时 %.1f 秒" % (out, len(rows), time.time()-t0))
-PYEOF
+# 台账 = 待上传清单的**唯一真相**：Step 3 按台账搬，Step 3 验收按台账点。
+# 必须包含"未切分的小文件"——它们不在 `（N）` 命名系列里，但同样要传。
+PYTHONUTF8=1 python3 "$SCRIPT_DIR/batch-file-plan.py" manifest "$SRC" "$MANIFEST" </dev/null
 
 # ---------- Step 3: 拍平移入监控目录 ----------
 echo ""
 echo "--- Step 3: 拍平移入 $DST ---"
-MOVE_OUT="$(PYTHONUTF8=1 python3 - "$SRC" "$DST" </dev/null <<'PYEOF'
-import os, shutil, re, sys
-src, dst = sys.argv[1], sys.argv[2]
-seg = re.compile(r"[（(]\d+[）)]$")
-VID = ('.mp4','.mkv','.avi','.wmv','.mov','.ts','.m4v','.mpg')
+# 按**台账**搬，而不是重新扫目录——片段一旦搬走，源目录里的原件就长得像
+# "未切分的小文件"，重新分类会把它也搬过去，导致同一份内容上传两遍。
+MOVE_OUT="$(PYTHONUTF8=1 python3 - "$SRC" "$DST" "$MANIFEST" </dev/null <<'PYEOF'
+import os, shutil, csv, sys
+src, dst, man = sys.argv[1], sys.argv[2], sys.argv[3]
+rows = list(csv.DictReader(open(man, encoding="utf-8-sig")))
 plan = []
-for dp, dn, fn in os.walk(src):
-    if '.mp4split_tmp' in dp: continue
-    for n in fn:
-        if n.lower().endswith(VID) and seg.search(os.path.splitext(n)[0]):
-            plan.append(os.path.join(dp, n))
+for r in rows:
+    p = os.path.join(src, r["relpath"])
+    if not os.path.exists(p):
+        p = os.path.join(src, r["name"])
+    plan.append(p)
+missing = [p for p in plan if not os.path.exists(p)]
+if missing:
+    print("[STOP] 台账里的文件在源目录找不到: %d" % len(missing))
+    for x in missing[:10]: print("  ", x)
+    sys.exit(3)
 clash = [p for p in plan if os.path.exists(os.path.join(dst, os.path.basename(p)))]
 if clash:
     print("[STOP] 目标已存在同名文件，先人工确认: %d" % len(clash))
@@ -166,12 +138,12 @@ if clash:
 os.makedirs(dst, exist_ok=True)
 for p in plan:
     shutil.move(p, os.path.join(dst, os.path.basename(p)))
-print("移入 %d 个片段 -> %s" % (len(plan), dst))
+print("移入 %d 个文件 -> %s" % (len(plan), dst))
 PYEOF
 )" && MOVE_RC=0 || MOVE_RC=$?
 echo "  $MOVE_OUT"
 if [ "$MOVE_RC" != "0" ]; then
-    echo "❌ 移动被中止（同名冲突），片段仍在源目录，未丢失"
+    echo "❌ 移动被中止（同名冲突/源文件缺失），文件仍在源目录，未丢失"
     exit 7
 fi
 
@@ -191,4 +163,4 @@ for m in missing[:10]: print("     缺失:", m)
 PYEOF
 
 echo ""
-echo "✅ 批次 ${BATCH} 完成：${SEG_N} 段已移入 ${DST}，等待 watcher 自动上传"
+echo "✅ 批次 ${BATCH} 完成：${UPLOAD_N} 个文件（片段 ${SEG_N} + 小文件 ${SMALL_N}）已移入 ${DST}，等待 watcher 自动上传"
