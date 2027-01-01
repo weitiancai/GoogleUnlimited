@@ -26,6 +26,11 @@
 #   ./recent.sh [分钟] [--list] [--live]   本次/最近传了什么
 #   ./check-missing.sh [--stats|--upload]  真正还有哪些没传
 #   ./search.sh <关键词> [过滤条件]        模糊搜索已同步的文件
+#
+# 另外两个批次级工具：
+#   ./gu.sh cleanup install | uninstall | status
+#         把「上传确认后自动删批次原件」挂成 launchd 任务
+#         （会话里的后台命令有 1 小时上限，长驻任务必须交给 launchd）
 
 set -u
 
@@ -72,6 +77,10 @@ case "${1:-}" in
     upstatus|upstat)
         shift
         exec "$SCRIPT_DIR/upload-status.sh" "$@"
+        ;;
+    cleanup)
+        shift
+        exec "$SCRIPT_DIR/cleanup-daemon.sh" "$@"
         ;;
 esac
 
