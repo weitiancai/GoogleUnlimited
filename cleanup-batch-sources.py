@@ -189,6 +189,7 @@ def main():
     db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
 
     plan, skipped = [], []
+    pending = 0          # 有台账、但片段还没全部上传确认的批次数
     for entry in sorted(os.listdir(root)):
         bdir = os.path.join(root, entry)
         if not os.path.isdir(bdir):
@@ -220,6 +221,7 @@ def main():
                 nohash.append(name)
 
         if missing:
+            pending += 1
             skipped.append((entry, "还有 %d 段没上传（%s…）" % (len(missing), missing[0])))
             continue
         if sizediff:
@@ -248,6 +250,7 @@ def main():
     print("=" * 78)
     total = sum(p[1] for p in plan)
     print(f"  ★ 可删原件: {len(plan)} 个文件 / {total/2**30:.2f} GB")
+    print(f"  ★ 待上传确认: {pending} 个批次（这些批次暂时不能删原件）")
     for path, size, batch in plan:
         print(f"      [{batch}] {os.path.basename(path)}  {size/2**30:.2f} GB")
     print()

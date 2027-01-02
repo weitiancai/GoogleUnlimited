@@ -24,19 +24,23 @@ echo "[$(date '+%H:%M:%S')] 守候原件清理：$SRC"
 while true; do
     out="$("$CLEANER" --dir "$SRC" --apply --purge 2>&1)"
     n="$(printf '%s' "$out" | grep -oE '可删原件: [0-9]+' | grep -oE '[0-9]+')"
+    pend="$(printf '%s' "$out" | grep -oE '待上传确认: [0-9]+' | grep -oE '[0-9]+')"
     moved="$(printf '%s' "$out" | grep -oE '已从废纸篓彻底移除 [0-9]+' | grep -oE '[0-9]+$')"
     if [ "${n:-0}" -gt 0 ]; then
         echo "[$(date '+%H:%M:%S')] 删除 $n 个原件（已彻底移除 ${moved:-0} 个，释放磁盘）"
     else
-        echo "[$(date '+%H:%M:%S')] 本批片段尚未全部上传确认，继续等待…"
+        echo "[$(date '+%H:%M:%S')] 本批片段尚未全部上传确认（${pend:-?} 个批次待传），继续等待…"
         sleep 600
         continue
     fi
-    # 连续两轮都没有可删项 ⇒ 已全部处理完
+    # 退出条件：既没有可删项、也没有待上传确认的批次。
+    # 早先只看「可删原件 = 0」就退出，会在片段还在传的时候就判定"全部完成"
+    # ——实测踩到：23:49 只删掉 1 个原件就退出，剩下 8 个原件（46 GB）一直没人管。
     sleep 60
     out2="$("$CLEANER" --dir "$SRC" 2>&1)"
     n2="$(printf '%s' "$out2" | grep -oE '可删原件: [0-9]+' | grep -oE '[0-9]+')"
-    if [ "${n2:-0}" -eq 0 ]; then
+    pend2="$(printf '%s' "$out2" | grep -oE '待上传确认: [0-9]+' | grep -oE '[0-9]+')"
+    if [ "${n2:-0}" -eq 0 ] && [ "${pend2:-0}" -eq 0 ]; then
         echo "[$(date '+%H:%M:%S')] ✔ 全部批次已上传确认并清理完毕"
         exit 0
     fi
