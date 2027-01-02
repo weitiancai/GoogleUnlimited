@@ -122,85 +122,124 @@ def write_example_config() -> None:
 
 # ---------------------------------------------------------------- 进度
 
-def uploaded_progress(prefix: str) -> tuple[int, int]:
-    """uploads 表里属于该前缀的（段数, 字节数）。"""
-    if not DB_FILE.exists():
-        return 0, 0
-    try:
-        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=10)
-        try:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM uploads WHERE path LIKE ?",
-                (prefix + "%",),
-            ).fetchone()
-            return int(row[0] or 0), int(row[1] or 0)
-        finally:
-            con.close()
-    except Exception:  # noqa: BLE001
-        return 0, 0
-
-
 MEDIA_EXT = (".mp4", ".mkv", ".mov", ".avi", ".wmv", ".m4v", ".ts", ".webm", ".mpg", ".mpeg")
 
 
-def known_uploaded_paths(watch_dir: str) -> set[str]:
-    """uploads 表里属于该监控目录的已入库文件路径（规范化后）。"""
-    if not DB_FILE.exists():
-        return set()
-    root = os.path.normcase(os.path.abspath(watch_dir))
-    try:
-        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=10)
+def watch_roots(cfg: dict) -> list[str]:
+    """监控目录清单——直接读 watcher 自己的 watch_dirs.txt，别自己维护一份。
+
+    盘符会变（E: 变 D:）、目录会增减，只有 watcher 读的那份才是真的。
+    读不到就退回 bark_config.json 里的 watch_dir。
+    """
+    roots: list[str] = []
+    f = BASE / "watch_dirs.txt"
+    if f.exists():
         try:
-            rows = con.execute(
-                "SELECT path FROM uploads WHERE path LIKE ?", (root + os.sep + "%",)
-            ).fetchall()
+            for line in f.read_text(encoding="utf-8-sig").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    roots.append(s)
+        except Exception:  # noqa: BLE001
+            roots = []
+    if not roots:
+        wd = str(cfg.get("watch_dir") or "").strip()
+        if wd:
+            roots = [wd]
+    return roots
+
+
+def _norm(p: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(p))
+    except Exception:  # noqa: BLE001
+        return os.path.normcase(p)
+
+
+def uploaded_progress(roots: list[str]) -> tuple[int, int]:
+    """uploads 表里属于这些监控根目录的（段数, 字节数），按路径去重。"""
+    if not DB_FILE.exists() or not roots:
+        return 0, 0
+    seen: dict[str, int] = {}
+    try:
+        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=30)
+        try:
+            for r in roots:
+                base = _norm(r)
+                for p, fs in con.execute(
+                    "SELECT path, file_size FROM uploads WHERE path LIKE ?",
+                    (base + os.sep + "%",),
+                ):
+                    seen.setdefault(_norm(p), int(fs or 0))
         finally:
             con.close()
     except Exception:  # noqa: BLE001
-        return set()
-    out: set[str] = set()
-    for (p,) in rows:
-        try:
-            out.add(os.path.normcase(os.path.abspath(p)))
-        except Exception:  # noqa: BLE001
-            continue
-    return out
+        return 0, 0
+    return len(seen), sum(seen.values())
 
 
-def scan_watch_dir(watch_dir: str) -> dict:
-    """扫描监控目录，区分「已入库」和「还没传」的媒体文件。
+def scan_watch_dirs(roots: list[str]) -> dict:
+    """扫描所有监控根目录，区分「已入库」和「还没传」的媒体文件。
 
-    不能用 on_disk - up_count 算待传数：up_count 是历史累计（含已被 purge
-    掉的上一批），新一批文件刚丢进来时差值会是 0，会把有待传文件误判成空闲。
-    只能按「这一条路径在不在 uploads 表里」逐个比。
+    两个坑：
+    1. 不能用「文件数 − uploads 行数」算待传数：uploads 是历史累计（含已被 purge
+       掉的旧批次），差值会是 0，把有待传文件误判成空闲。
+    2. 中转目录会让路径对不上：片段从 D:\\PhotosUpload 搬到 C:\\DStage 再上传，
+       库里记的是 C:\\DStage 的路径，磁盘上的文件却还在 D:\\PhotosUpload。
+       所以除了比对绝对路径，还比对**相对路径**——同一个根下的相对路径相同就算已传。
     """
-    root = Path(watch_dir)
-    out = {"total": 0, "done": 0, "pending": 0, "pending_bytes": 0, "total_bytes": 0}
-    if not root.is_dir():
+    out = {"total": 0, "done": 0, "pending": 0, "pending_bytes": 0,
+           "total_bytes": 0, "roots": len(roots)}
+    if not roots:
         return out
-    known = known_uploaded_paths(watch_dir)
-    for dp, _dn, fn in os.walk(root):
-        for name in fn:
-            if not name.lower().endswith(MEDIA_EXT):
-                continue
-            full = os.path.join(dp, name)
-            out["total"] += 1
+
+    # 每个根：库里的绝对路径集合 + 相对路径集合
+    abs_by_root: dict[str, set[str]] = {}
+    rel_all: set[str] = set()
+    for r in roots:
+        abs_by_root[r] = set()
+    if DB_FILE.exists():
+        try:
+            con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=10)
             try:
-                size = os.path.getsize(full)
-            except OSError:
-                size = 0
-            out["total_bytes"] += size
-            if os.path.normcase(os.path.abspath(full)) in known:
-                out["done"] += 1
-            else:
-                out["pending"] += 1
-                out["pending_bytes"] += size
+                for r in roots:
+                    base = _norm(r)
+                    for (p,) in con.execute(
+                        "SELECT path FROM uploads WHERE path LIKE ?", (base + os.sep + "%",)
+                    ):
+                        abs_by_root[r].add(_norm(p))
+                        try:
+                            rel_all.add(os.path.relpath(p, r).lower())
+                        except Exception:  # noqa: BLE001
+                            pass
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for r in roots:
+        root_path = Path(r)
+        if not root_path.is_dir():
+            continue
+        known = abs_by_root.get(r) or set()
+        for dp, _dn, fn in os.walk(root_path):
+            for name in fn:
+                if not name.lower().endswith(MEDIA_EXT):
+                    continue
+                full = os.path.join(dp, name)
+                out["total"] += 1
+                try:
+                    size = os.path.getsize(full)
+                except OSError:
+                    size = 0
+                out["total_bytes"] += size
+                rel = os.path.relpath(full, r).lower()
+                if _norm(full) in known or rel in rel_all:
+                    out["done"] += 1
+                else:
+                    out["pending"] += 1
+                    out["pending_bytes"] += size
     return out
 
-
-def pending_on_disk(watch_dir: str) -> int:
-    """监控目录里还没入库的媒体文件数。"""
-    return int(scan_watch_dir(watch_dir)["pending"])
 
 
 def live_progress() -> dict:
@@ -237,15 +276,29 @@ def live_progress() -> dict:
     return out
 
 
-def watch_disk_free_gb(watch_dir: str) -> float:
-    """监控目录所在盘（C:\\ 或 E:\\）的空闲 GB——比系统盘更有意义。"""
-    try:
-        root = Path(watch_dir)
-        if not root.is_dir():
-            root = Path(watch_dir).anchor or "C:/"
-        return shutil.disk_usage(str(root)).free / 1024 ** 3
-    except Exception:  # noqa: BLE001
+def watch_disks(roots: list[str]) -> dict:
+    """监控目录所在的所有盘：{"D:": 29.6, "C:": 178.4}（GB 空闲）。"""
+    out: dict[str, float] = {}
+    for r in roots:
+        try:
+            root = Path(r)
+            anchor = root.anchor or "C:\\"
+            if not root.is_dir():
+                # 目录不存在（盘没挂上/盘符变了）→ 回退到盘符本身
+                anchor = anchor if len(anchor) >= 2 else "C:\\"
+            free = shutil.disk_usage(anchor).free / 1024 ** 3
+            out[anchor.upper()] = round(free, 2)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def watch_disk_free_gb(roots: list[str]) -> float:
+    """监控目录所在盘的最小空闲 GB——比系统盘更有意义。"""
+    d = watch_disks(roots)
+    if not d:
         return disk_free_gb()
+    return min(d.values())
 
 
 def last_success_age_min() -> float | None:
@@ -326,10 +379,11 @@ def build_report(cfg: dict) -> dict:
     hb = read_heartbeat()
     prog = read_last_progress()
     procs = processes()
-    watch_dir = str(cfg.get("watch_dir") or r"E:\PhotosUpload")
+    roots = watch_roots(cfg)
+    watch_dir = roots[0] if roots else str(cfg.get("watch_dir") or r"E:\PhotosUpload")
 
-    up_count, up_bytes = uploaded_progress(watch_dir)
-    disk = scan_watch_dir(watch_dir)
+    up_count, up_bytes = uploaded_progress(roots)
+    disk = scan_watch_dirs(roots)
     on_disk = int(disk["total"])
     pending = int(disk["pending"])
 
@@ -343,7 +397,10 @@ def build_report(cfg: dict) -> dict:
     prev_count = int(prev.get("uploaded_count") or 0)
     prev_bytes = int(prev.get("uploaded_bytes") or 0)
     prev_ts = prev.get("checked_at")
-    first_run = prev_count == 0 and not prev_ts
+    prev_roots = prev.get("roots") or []
+    # 监控目录清单变了（盘符换了、目录增减）→ 上次的计数没有可比性，重新起算
+    roots_changed = [str(r).lower() for r in prev_roots] != [str(r).lower() for r in roots]
+    first_run = (prev_count == 0 and not prev_ts) or roots_changed
 
     delta_count = (up_count - prev_count) if not first_run else None
     delta_bytes = (up_bytes - prev_bytes) if not first_run else None
@@ -390,7 +447,18 @@ def build_report(cfg: dict) -> dict:
 
     eta_hours = None
     if rate_mbps and rate_mbps > 0 and remaining_seg:
-        eta_hours = remaining_seg * AVG_SEG_MB / rate_mbps / 3600
+        # 用真实的待传字节数算，比按 470MB 均值估准
+        pend_mb = int(disk["pending_bytes"]) / 1024 / 1024
+        eta_hours = (pend_mb if pend_mb > 0
+                     else remaining_seg * AVG_SEG_MB) / rate_mbps / 3600
+
+    # 进度百分比：库里已入库的 + 磁盘上还欠着的 = 本批总数
+    batch_total = up_count + pending
+    percent = None
+    if batch_total > 0:
+        percent = round(up_count * 100 / batch_total, 1)
+    elif on_disk:
+        percent = round(disk["done"] * 100 / on_disk, 1)
 
     if problems:
         status = "STALL"
@@ -409,6 +477,8 @@ def build_report(cfg: dict) -> dict:
         "on_disk": on_disk,
         "done_on_disk": int(disk["done"]),
         "remaining_segments": remaining_seg,
+        "pending_gb": round(int(disk["pending_bytes"]) / 1024 ** 3, 2),
+        "batch_total": batch_total,
         "idle": idle,
         "delta_count": delta_count,
         "delta_gb": round(delta_bytes / 1024 ** 3, 2) if delta_bytes is not None else None,
@@ -421,7 +491,7 @@ def build_report(cfg: dict) -> dict:
         "current_size_mb": round((live["total"] or hb.get("current_size") or 0) / 1048576, 1),
         "live_percent": (round(live["uploaded"] * 100 / live["total"], 1)
                          if live["total"] else None),
-        "percent": round(disk["done"] * 100 / on_disk, 1) if on_disk else None,
+        "percent": percent,
         "last_success_age_min": round(succ_age, 1) if succ_age is not None else None,
         "progress_age_min": round(prog_age, 1) if prog_age is not None else None,
         "db_log_age_min": round(db_age, 1) if db_age is not None else None,
@@ -429,7 +499,9 @@ def build_report(cfg: dict) -> dict:
         "gotohp_alive": gotohp_alive,
         "pwsh_pids": [p["pid"] for p in procs["pwsh"]],
         "disk_gb": round(disk_free_gb(), 2),
-        "watch_disk_gb": round(watch_disk_free_gb(watch_dir), 2),
+        "watch_disk_gb": round(watch_disk_free_gb(roots), 2),
+        "watch_disks": watch_disks(roots),
+        "watch_roots": roots,
         "watch_dir": watch_dir,
     }
 
@@ -443,15 +515,16 @@ def format_body(rep: dict) -> str:
         lines.append("状态：空闲待命 ✅（没有待传文件，watcher 在等下一批）")
     else:
         lines.append("状态：异常 ❌ " + "；".join(rep["problems"]))
-    if rep.get("percent") is not None:
-        lines.append(f"进度：{rep['uploaded_count']}/{rep['on_disk']} 段 · "
-                     f"{rep['uploaded_gb']} GB（{rep['percent']}%）")
+    if rep.get("percent") is not None and rep.get("batch_total"):
+        lines.append(f"进度：{rep['uploaded_count']}/{rep['batch_total']} 段 · "
+                     f"{rep['uploaded_gb']} GB（{rep['percent']}%）"
+                     f"　还剩 {rep.get('remaining_segments', 0)} 段 / {rep.get('pending_gb', 0)} GB")
     elif rep.get("on_disk") == 0:
         lines.append(f"进度：已传 {rep['uploaded_count']} 段 · {rep['uploaded_gb']} GB"
                      "（本地副本已清理）")
     else:
         lines.append(f"进度：已传 {rep['uploaded_count']} 段 · {rep['uploaded_gb']} GB")
-    if rep.get("hours_since_last"):
+    if rep.get("hours_since_last") and rep.get("delta_count") is not None:
         delta = f"+{rep['delta_count']} 段 / {rep['delta_gb']} GB"
         if rep.get("rate_mbps"):
             delta += f"（{rep['hours_since_last']}h，{rep['rate_mbps']} MB/s）"
@@ -464,8 +537,12 @@ def format_body(rep: dict) -> str:
         name = os.path.basename(rep["current_file"])
         live_txt = f"（{rep['live_percent']}%）" if rep.get("live_percent") else ""
         lines.append(f"在传：{name} {rep['current_size_mb']} MB{live_txt}")
-    tail = (f"{Path(rep['watch_dir']).anchor or 'C:'} 盘空闲 {rep.get('watch_disk_gb', rep['disk_gb'])} GB"
-            f" · watcher {'在' if rep['watcher_alive'] else '不在'}")
+    disks = rep.get("watch_disks") or {}
+    if disks:
+        dtxt = " · ".join(f"{k} 空闲 {v} GB" for k, v in sorted(disks.items()))
+    else:
+        dtxt = f"{Path(rep['watch_dir']).anchor or 'C:'} 盘空闲 {rep.get('watch_disk_gb', rep['disk_gb'])} GB"
+    tail = f"{dtxt} · watcher {'在' if rep['watcher_alive'] else '不在'}"
     if rep.get("last_success_age_min") is not None:
         tail += f" · 最近成功 {rep['last_success_age_min']} 分钟前"
     lines.append(tail)
@@ -544,6 +621,7 @@ def main() -> int:
         "uploaded_count": rep["uploaded_count"],
         "uploaded_bytes": rep["uploaded_bytes"],
         "status": rep["status"],
+        "roots": rep.get("watch_roots") or [],
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     pushed = None
@@ -555,7 +633,11 @@ def main() -> int:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         print(f"[{rep['checked_at']}] status={rep['status']}")
-        if rep.get("on_disk"):
+        if rep.get("batch_total"):
+            print(f"  进度   : {rep['uploaded_count']}/{rep['batch_total']} 段  "
+                  f"{rep['uploaded_gb']} GB  ({rep['percent']}%)  "
+                  f"还剩 {rep.get('remaining_segments', 0)} 段 / {rep.get('pending_gb', 0)} GB")
+        elif rep.get("on_disk"):
             print(f"  进度   : {rep['uploaded_count']}/{rep['on_disk']} 段  "
                   f"{rep['uploaded_gb']} GB  ({rep['percent']}%)")
         else:
@@ -568,8 +650,11 @@ def main() -> int:
             print(f"  在传   : {os.path.basename(str(rep['current_file']))}  {rep['current_size_mb']} MB")
         else:
             print("  在传   : 无")
-        print(f"  磁盘   : {Path(rep['watch_dir']).anchor} 盘 {rep.get('watch_disk_gb')} GB   "
-              f"watcher={'alive' if rep['watcher_alive'] else 'DEAD'}")
+        disks = rep.get("watch_disks") or {}
+        dtxt = " · ".join(f"{k} {v} GB" for k, v in sorted(disks.items())) or f"{Path(rep['watch_dir']).anchor} {rep.get('watch_disk_gb')} GB"
+        print(f"  磁盘   : {dtxt}   watcher={'alive' if rep['watcher_alive'] else 'DEAD'}")
+        if rep.get("watch_roots"):
+            print(f"  监控   : {', '.join(rep['watch_roots'])}")
         if rep.get("eta_hours"):
             print(f"  预计   : {rep['eta_hours']} 小时后完成（{rep['eta_at']}）")
         for p in rep["problems"]:

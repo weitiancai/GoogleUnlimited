@@ -58,9 +58,14 @@ https://api.day.app/<你的key>/<标题>/<正文>?group=GoogleUnlimited&ttl=600
 | `group` | 通知分组 | `GoogleUnlimited` |
 | `ttl` | 锁屏通知保留秒数 | `600` |
 | `sound` / `icon` | 推送声音 / 图标 URL | 空 |
-| `watch_dir` | 被监控的目录（决定统计哪些文件、uploads 表按哪个前缀查） | `E:\PhotosUpload` |
+| `watch_dir` | **兜底值**。真正的监控目录清单是同目录的 `watch_dirs.txt`（watcher 自己读的那份），看门狗跟着它走 | `D:\PhotosUpload` |
 | `stall_minutes` | 多久没成功传完一个就算卡住 | `30` |
 | `interval_hours` | 计划任务间隔小时数 | `12` |
+
+> **为什么跟着 `watch_dirs.txt` 走**：盘符会变、目录会增减，只有 watcher 读的那份清单才是真的。
+> 曾经看门狗死盯着 `E:\PhotosUpload`，结果外部盘重启后变成 `D:`，
+> 它对着一个不存在的路径报「空闲待命 ✅」——批次明明在传，它却在说一切正常。
+> 现在监控根目录从 `watch_dirs.txt` 读取，多个根一起统计。
 
 ---
 
@@ -74,8 +79,8 @@ silent 后台模式下这三个值**恒为 0**（队列只在内存里），拿�
 唯一可信的进度来源是 `gphotos.db` 的 `uploads` 表：
 
 ```
-已传段数 = SELECT COUNT(*) FROM uploads WHERE path LIKE '<watch_dir>%'
-已传字节 = SELECT SUM(file_size) FROM uploads WHERE path LIKE '<watch_dir>%'
+已传段数 = SELECT COUNT(*) FROM uploads WHERE path LIKE '<根目录>%'   -- 每个根各查一次
+已传字节 = SELECT SUM(file_size) FROM uploads WHERE path LIKE '<根目录>%'
 ```
 
 ### 和上次比
@@ -87,10 +92,12 @@ silent 后台模式下这三个值**恒为 0**（队列只在内存里），拿�
 | `uploaded_count` | 上次巡检时已传段数 |
 | `uploaded_bytes` | 上次巡检时已传字节 |
 | `checked_at` | 上次巡检时间 |
+| `roots` | 上次巡检时的监控根目录清单 |
 
 由此算出：**这几个小时推进了多少段 / 多少 GB / 平均速率多少 MB/s / 按这个速率还剩多久**。
 
 首次运行没有可比对象，报告里不显示「较上次」。
+**监控根目录清单变了**（盘符换了、目录增减）→ 上次计数没有可比性，自动重新起算，不算出负的推进量。
 
 ### 卡住的判定（任一命中就报警）
 
@@ -121,7 +128,11 @@ silent 后台模式下这三个值**恒为 0**（队列只在内存里），拿�
 > **待传数不能靠「目录文件数 − uploads 表行数」算。**
 > `uploads` 表的行数是历史累计（含已被 purge 掉的上一批），
 > 上一批清空、新一批刚丢进来的那一刻，差值会是 0，会把有待传文件误判成空闲。
-> 现在是逐个文件比路径：**这条路径在不在 `uploads` 表里**。
+> 现在是逐个文件比：**这条路径在不在 `uploads` 表里**。
+>
+> **中转目录会让绝对路径对不上。** 片段先落在 `D:\PhotosUpload\2025-04-02\X.mp4`，
+> 搬到 `C:\DStage\2025-04-02\X.mp4` 再上传，库里记的是后者。
+> 所以除了比绝对路径，还比**相对路径**——同一个根下的相对路径相同，就算已入库。
 
 ---
 
@@ -130,11 +141,11 @@ silent 后台模式下这三个值**恒为 0**（队列只在内存里），拿�
 ```
 GoogleUnlimited 上传看门狗
 状态：正常推进 ✅
-进度：1112/1188 段 · 520.51 GB（93.6%）
+进度：250/560 段 · 117.08 GB（44.6%）　还剩 310 段 / 145.09 GB
 较上次：+38 段 / 18.9 GB（12.0h，1.57 MB/s）
 预计剩余 6.6 小时 → 01-01 00:30 完成
 在传：blk-424（8）.mp4 437.6 MB
-E:\ 盘空闲 55.65 GB · watcher 在 · 最近成功 0.1 分钟前
+C:\ 盘空闲 178.39 GB · D:\ 盘空闲 29.59 GB · watcher 在 · 最近成功 0.1 分钟前
 ```
 
 异常时第一行变成：

@@ -5,8 +5,9 @@
   "ttl": 600,
   "sound": "",
   "icon": "",
-  "watch_dir": "E:\\PhotosUpload",
+  "watch_dir": "D:\\PhotosUpload",
   "stall_minutes": 30,
   "interval_hours": 12,
-  "_note": "key 从 Bark App 右上角复制，形如 xxxxxxxxxxxxxxxxxxxxxxxx。填好后另存为 bark_config.json（该文件已在 .gitignore 里，不会进仓库）。也可以用环境变量 BARK_KEY 代替本文件。"
+  "_note": "key 从 Bark App 右上角复制，形如 xxxxxxxxxxxxxxxxxxxxxxxx。填好后另存为 bark_config.json（该文件已在 .gitignore 里，不会进仓库）。也可以用环境变量 BARK_KEY 代替本文件。",
+  "_watch_dirs": "watch_dir 只是兜底值。真正生效的监控目录清单是同目录下的 watch_dirs.txt（watcher 自己读的那份），看门狗跟着它走；盘符变了改 watch_dirs.txt 即可，不用改这里。"
 }
